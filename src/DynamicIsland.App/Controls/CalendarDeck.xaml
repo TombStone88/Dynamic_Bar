@@ -1,0 +1,115 @@
+<UserControl x:Class="DynamicIsland.App.Controls.CalendarDeck"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Width="360" Height="180"
+             SnapsToDevicePixels="True">
+
+    <UserControl.Clip>
+        <RectangleGeometry Rect="0,0,360,180" RadiusX="28" RadiusY="28" />
+    </UserControl.Clip>
+
+    <Grid Margin="12,12,10,12">
+        <Grid.ColumnDefinitions>
+            <!-- Left Inset Card (Terracotta / Date Hero) -->
+            <ColumnDefinition Width="110" />
+            <!-- Calendar Day Grid -->
+            <ColumnDefinition Width="*" />
+            <!-- 2-Dot Pagination Rail -->
+            <ColumnDefinition Width="18" />
+        </Grid.ColumnDefinitions>
+
+        <!-- Left Inset Card -->
+        <Border Grid.Column="0"
+                Background="#16171D"
+                BorderBrush="#18FFFFFF"
+                BorderThickness="1"
+                CornerRadius="18"
+                Padding="12,14"
+                VerticalAlignment="Stretch">
+            <StackPanel VerticalAlignment="Center">
+                <!-- Month & Year Header -->
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock x:Name="MonthText"
+                               Text="NOVEMBER"
+                               FontFamily="Segoe UI Variable Display, Segoe UI, sans-serif"
+                               FontWeight="Bold"
+                               FontSize="10"
+                               Foreground="#E06653" />
+                    <TextBlock x:Name="YearText"
+                               Text="2026"
+                               FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
+                               FontWeight="SemiBold"
+                               FontSize="10"
+                               Foreground="#64748B"
+                               Margin="5,0,0,0" />
+                </StackPanel>
+
+                <!-- Giant Day Numeral -->
+                <TextBlock x:Name="DayNumberText"
+                           Text="6"
+                           FontFamily="Segoe UI Variable Display, Segoe UI, sans-serif"
+                           FontWeight="Black"
+                           FontSize="42"
+                           Foreground="#F8FAFC"
+                           Margin="0,1,0,0"
+                           LineHeight="44" />
+
+                <!-- Day of Week -->
+                <TextBlock x:Name="DayOfWeekText"
+                           Text="Friday"
+                           FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
+                           FontWeight="Medium"
+                           FontSize="11.5"
+                           Foreground="#94A3B8"
+                           Margin="0,2,0,0" />
+            </StackPanel>
+        </Border>
+
+        <!-- Center: Calendar Grid -->
+        <Grid Grid.Column="1" Margin="14,4,10,4" VerticalAlignment="Center">
+            <Grid.RowDefinitions>
+                <!-- Day-of-week header -->
+                <RowDefinition Height="Auto" />
+                <!-- 6 weeks of days -->
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <!-- Day Headers: S M T W T F S -->
+            <UniformGrid Grid.Row="0" Columns="7" Margin="0,0,0,8">
+                <TextBlock Text="S" Foreground="#EF4444" FontWeight="SemiBold" FontSize="10" HorizontalAlignment="Center" />
+                <TextBlock Text="M" Foreground="#64748B" FontWeight="SemiBold" FontSize="10" HorizontalAlignment="Center" />
+                <TextBlock Text="T" Foreground="#64748B" FontWeight="SemiBold" FontSize="10" HorizontalAlignment="Center" />
+                <TextBlock Text="W" Foreground="#64748B" FontWeight="SemiBold" FontSize="10" HorizontalAlignment="Center" />
+                <TextBlock Text="T" Foreground="#64748B" FontWeight="SemiBold" FontSize="10" HorizontalAlignment="Center" />
+                <TextBlock Text="F" Foreground="#64748B" FontWeight="SemiBold" FontSize="10" HorizontalAlignment="Center" />
+                <TextBlock Text="S" Foreground="#EF4444" FontWeight="SemiBold" FontSize="10" HorizontalAlignment="Center" />
+            </UniformGrid>
+
+            <!-- Days Grid -->
+            <UniformGrid x:Name="DaysGrid" Grid.Row="1" Columns="7" Rows="6" />
+        </Grid>
+
+        <!-- Right: 2-Dot Vertical Pagination Rail (Calendar <-> Music) -->
+        <StackPanel Grid.Column="2"
+                    VerticalAlignment="Center"
+                    HorizontalAlignment="Center">
+            <!-- Active dot (Calendar = index 0) -->
+            <Ellipse x:Name="DotCalendar"
+                     Width="6" Height="6"
+                     Fill="#E06653"
+                     Margin="0,3"
+                     Cursor="Hand"
+                     ToolTip="Calendar"
+                     MouseLeftButtonDown="OnDotCalendarClick" />
+
+            <!-- Inactive dot (Music = index 1) -->
+            <Ellipse x:Name="DotMusic"
+                     Width="6" Height="6"
+                     Fill="#44FFFFFF"
+                     Margin="0,3"
+                     Cursor="Hand"
+                     ToolTip="Music Deck"
+                     MouseLeftButtonDown="OnDotMusicClick" />
+        </StackPanel>
+    </Grid>
+</UserControl>

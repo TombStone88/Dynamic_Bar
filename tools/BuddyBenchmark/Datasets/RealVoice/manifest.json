@@ -1,0 +1,98 @@
+[
+  {
+    "Id": "RV01",
+    "Category": "Real Voice",
+    "GroundTruth": "open chrome",
+    "ExpectedTool": "open_application",
+    "ExpectedTarget": "chrome",
+    "ExpectedIntent": "Real user utterance of \u0027Open Chrome\u0027",
+    "WavFileName": "RV01_open_chrome.wav",
+    "WavFilePath": "",
+    "PcmBytes": "",
+    "DurationSeconds": 0
+  },
+  {
+    "Id": "RV02",
+    "Category": "Real Voice",
+    "GroundTruth": "open calculator",
+    "ExpectedTool": "open_application",
+    "ExpectedTarget": "calc",
+    "ExpectedIntent": "Real user utterance of \u0027Open Calculator\u0027",
+    "WavFileName": "RV02_open_calculator.wav",
+    "WavFilePath": "",
+    "PcmBytes": "",
+    "DurationSeconds": 0
+  },
+  {
+    "Id": "RV03",
+    "Category": "Real Voice",
+    "GroundTruth": "open notepad",
+    "ExpectedTool": "open_application",
+    "ExpectedTarget": "notepad",
+    "ExpectedIntent": "Real user utterance of \u0027Open Notepad\u0027",
+    "WavFileName": "RV03_open_notepad.wav",
+    "WavFilePath": "",
+    "PcmBytes": "",
+    "DurationSeconds": 0
+  },
+  {
+    "Id": "RV04",
+    "Category": "Real Voice",
+    "GroundTruth": "open settings",
+    "ExpectedTool": "open_application",
+    "ExpectedTarget": "settings",
+    "ExpectedIntent": "Real user utterance of \u0027Open Settings\u0027",
+    "WavFileName": "RV04_open_settings.wav",
+    "WavFilePath": "",
+    "PcmBytes": "",
+    "DurationSeconds": 0
+  },
+  {
+    "Id": "RV05",
+    "Category": "Real Voice",
+    "GroundTruth": "open spotify",
+    "ExpectedTool": "open_application",
+    "ExpectedTarget": "spotify",
+    "ExpectedIntent": "Real user utterance of \u0027Open Spotify\u0027",
+    "WavFileName": "RV05_open_spotify.wav",
+    "WavFilePath": "",
+    "PcmBytes": "",
+    "DurationSeconds": 0
+  },
+  {
+    "Id": "RV06",
+    "Category": "Real Voice",
+    "GroundTruth": "open google chrome",
+    "ExpectedTool": "open_application",
+    "ExpectedTarget": "chrome",
+    "ExpectedIntent": "Real user utterance of \u0027Open Google Chrome\u0027",
+    "WavFileName": "RV06_open_google_chrome.wav",
+    "WavFilePath": "",
+    "PcmBytes": "",
+    "DurationSeconds": 0
+  },
+  {
+    "Id": "RV07",
+    "Category": "Real Voice",
+    "GroundTruth": "please open chrome",
+    "ExpectedTool": "open_application",
+    "ExpectedTarget": "chrome",
+    "ExpectedIntent": "Real user utterance of \u0027Please open Chrome\u0027",
+    "WavFileName": "RV07_please_open_chrome.wav",
+    "WavFilePath": "",
+    "PcmBytes": "",
+    "DurationSeconds": 0
+  },
+  {
+    "Id": "RV08",
+    "Category": "Real Voice",
+    "GroundTruth": "how has the plant grown",
+    "ExpectedTool": "",
+    "ExpectedTarget": "",
+    "ExpectedIntent": "Real user utterance of \u0027How has the plant grown?\u0027",
+    "WavFileName": "RV08_how_has_the_plant_grown.wav",
+    "WavFilePath": "",
+    "PcmBytes": "",
+    "DurationSeconds": 0
+  }
+]

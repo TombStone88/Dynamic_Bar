@@ -1,0 +1,75 @@
+<UserControl x:Class="DynamicIsland.App.Controls.VolumeHud"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" 
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008" 
+             mc:Ignorable="d" 
+             Width="224" Height="38">
+
+    <UserControl.Clip>
+        <RectangleGeometry Rect="0,0,224,38" RadiusX="19" RadiusY="19" />
+    </UserControl.Clip>
+
+    <Grid Background="Transparent">
+        <Border Background="#111216"
+                BorderBrush="#252830"
+                BorderThickness="1"
+                CornerRadius="19"
+                Padding="12,0,14,0">
+            <Grid VerticalAlignment="Center">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <!-- Speaker Icon -->
+                <Path x:Name="SpeakerIcon"
+                      Grid.Column="0"
+                      Width="14" Height="14"
+                      Stretch="Uniform"
+                      Fill="#94A3B8"
+                      Margin="0,0,10,0"
+                      VerticalAlignment="Center"
+                      Data="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02z" />
+
+                <!-- Progress Track -->
+                <Grid Grid.Column="1" Height="5" Margin="0,0,10,0" VerticalAlignment="Center">
+                    <Border Background="#252A36" CornerRadius="2.5" />
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition x:Name="ActiveTrackCol" Width="50*" />
+                            <ColumnDefinition x:Name="InactiveTrackCol" Width="50*" />
+                        </Grid.ColumnDefinitions>
+                        <Border Grid.Column="0" CornerRadius="2.5">
+                            <Border.Background>
+                                <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                    <GradientStop Color="#38BDF8" Offset="0" />
+                                    <GradientStop Color="#818CF8" Offset="1" />
+                                </LinearGradientBrush>
+                            </Border.Background>
+                        </Border>
+                    </Grid>
+                </Grid>
+
+                <!-- Percentage + VOL -->
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock x:Name="VolPercentText"
+                               Text="50%"
+                               FontFamily="Segoe UI Variable Display, Segoe UI, sans-serif"
+                               FontSize="11"
+                               FontWeight="SemiBold"
+                               Foreground="#F8FAFC"
+                               VerticalAlignment="Center" />
+                    <TextBlock Text="VOL"
+                               FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
+                               FontSize="8"
+                               FontWeight="Bold"
+                               Foreground="#64748B"
+                               Margin="4,1,0,0"
+                               VerticalAlignment="Center" />
+                </StackPanel>
+            </Grid>
+        </Border>
+    </Grid>
+</UserControl>
