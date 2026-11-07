@@ -1,0 +1,93 @@
+<UserControl x:Class="DynamicIsland.App.Controls.GamingChip"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Width="290" Height="34"
+             SnapsToDevicePixels="True">
+
+    <UserControl.Clip>
+        <RectangleGeometry Rect="0,0,290,34" RadiusX="17" RadiusY="17" />
+    </UserControl.Clip>
+
+    <Grid HorizontalAlignment="Center" VerticalAlignment="Center" Margin="10,0">
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+
+            <!-- Pulsing Emerald Status Dot -->
+            <Ellipse x:Name="PulsingEmeraldDot"
+                     Width="6" Height="6"
+                     Fill="#10B981"
+                     Margin="0,0,6,0"
+                     VerticalAlignment="Center">
+                <Ellipse.Effect>
+                    <DropShadowEffect Color="#10B981" BlurRadius="5" ShadowDepth="0" Opacity="0.8" />
+                </Ellipse.Effect>
+                <Ellipse.Triggers>
+                    <EventTrigger RoutedEvent="Loaded">
+                        <BeginStoryboard>
+                            <Storyboard RepeatBehavior="Forever" AutoReverse="True">
+                                <DoubleAnimation Storyboard.TargetProperty="Opacity"
+                                                 From="1.0" To="0.35"
+                                                 Duration="0:0:1.0" />
+                            </Storyboard>
+                        </BeginStoryboard>
+                    </EventTrigger>
+                </Ellipse.Triggers>
+            </Ellipse>
+
+            <!-- Game Title -->
+            <TextBlock x:Name="GameTitleText"
+                       Text="Game Active"
+                       FontFamily="Segoe UI Variable Display, Segoe UI, sans-serif"
+                       FontWeight="SemiBold"
+                       FontSize="11"
+                       Foreground="#F8FAFC"
+                       MaxWidth="95"
+                       TextTrimming="CharacterEllipsis"
+                       VerticalAlignment="Center" />
+
+            <!-- Hairline Divider -->
+            <Border Width="1" Height="12"
+                    Margin="8,0"
+                    Background="{StaticResource MutedDividerBrush}"
+                    VerticalAlignment="Center" />
+
+            <!-- FPS Counter -->
+            <TextBlock x:Name="FpsText"
+                       Text="FPS --"
+                       FontFamily="Consolas, Segoe UI, monospace"
+                       FontWeight="Bold"
+                       FontSize="11"
+                       Foreground="#10B981"
+                       VerticalAlignment="Center" />
+
+            <!-- Hairline Divider -->
+            <Border Width="1" Height="12"
+                    Margin="8,0"
+                    Background="{StaticResource MutedDividerBrush}"
+                    VerticalAlignment="Center" />
+
+            <!-- GPU Temp -->
+            <TextBlock x:Name="GpuTempText"
+                       Text="GPU --"
+                       FontFamily="Consolas, Segoe UI, monospace"
+                       FontWeight="Medium"
+                       FontSize="10.5"
+                       Foreground="#94A3B8"
+                       VerticalAlignment="Center" />
+
+            <!-- Hairline Divider -->
+            <Border Width="1" Height="12"
+                    Margin="6,0"
+                    Background="{StaticResource MutedDividerBrush}"
+                    VerticalAlignment="Center" />
+
+            <!-- Frametime / CPU -->
+            <TextBlock x:Name="FrametimeText"
+                       Text="-- ms"
+                       FontFamily="Consolas, Segoe UI, monospace"
+                       FontWeight="Medium"
+                       FontSize="10"
+                       Foreground="#64748B"
+                       VerticalAlignment="Center" />
+        </StackPanel>
+    </Grid>
+</UserControl>

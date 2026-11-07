@@ -1,0 +1,231 @@
+<Window x:Class="DynamicIsland.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:DynamicIsland.App.Controls"
+        Title="DynamicIsland"
+        Width="500" Height="260"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="{x:Null}"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ResizeMode="NoResize"
+        WindowStartupLocation="Manual"
+        SnapsToDevicePixels="True"
+        UseLayoutRounding="True"
+        RenderOptions.BitmapScalingMode="HighQuality">
+
+    <Window.Resources>
+        <!-- Drop shadow effect for the island matching HTML box-shadow spec -->
+        <DropShadowEffect x:Key="IslandShadow"
+                          Color="Black"
+                          BlurRadius="24"
+                          ShadowDepth="4"
+                          Direction="270"
+                          Opacity="0.55"
+                          RenderingBias="Performance" />
+    </Window.Resources>
+
+    <!-- Master root grid allows non-blocking click-through while hosting the top activation zone -->
+    <Grid x:Name="RootWindowGrid">
+        <!-- Activation Zone at screen top center: 260px wide, 8px tall, flush at monitor top edge -->
+        <Border x:Name="TopActivationZone"
+                Width="260" Height="8"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Top"
+                Background="Transparent"
+                MouseEnter="OnActivationZoneMouseEnter"
+                MouseLeave="OnActivationZoneMouseLeave" />
+
+        <!-- The master container is transparent; IslandShell and ambient IslandGlow are centered -->
+        <Grid x:Name="MasterGrid"
+              HorizontalAlignment="Center"
+              VerticalAlignment="Top"
+              Margin="0,14,0,0">
+            <Grid.RenderTransform>
+                <TranslateTransform x:Name="IslandTranslate" X="0" Y="0" />
+            </Grid.RenderTransform>
+
+            <!-- Layer A: Ambient Red Blurred Glow behind the island (Active in expanded states only) -->
+            <Border x:Name="IslandGlow"
+                    Width="168" Height="36"
+                    CornerRadius="18"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Top"
+                    IsHitTestVisible="False"
+                    Opacity="0">
+                <Border.Background>
+                    <RadialGradientBrush x:Name="AmbientRedGlowBrush"
+                                         MappingMode="Absolute"
+                                         Center="84,18"
+                                         GradientOrigin="84,18"
+                                         RadiusX="160" RadiusY="160">
+                        <GradientStop Color="#00000000" Offset="0.0" />
+                        <GradientStop Color="#00000000" Offset="0.50" />
+                        <GradientStop Color="#00000000" Offset="0.80" />
+                    </RadialGradientBrush>
+                </Border.Background>
+                <Border.Effect>
+                    <BlurEffect Radius="26" RenderingBias="Performance" />
+                </Border.Effect>
+            </Border>
+
+            <!-- Layer B: Deep Matte Obsidian Capsule (#0B0C10) -->
+            <Border x:Name="IslandShell"
+                    Width="168" Height="36"
+                    CornerRadius="18"
+                    Background="{StaticResource IslandBackgroundBrush}"
+                    BorderBrush="{StaticResource GlassBorderBrush}"
+                    BorderThickness="1"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Top"
+                    SnapsToDevicePixels="True"
+                    AllowDrop="True"
+                    DragEnter="OnIslandDragEnter"
+                    DragOver="OnIslandDragOver"
+                    DragLeave="OnIslandDragLeave"
+                    Drop="OnIslandDrop"
+                    MouseMove="OnIslandMouseMove"
+                    MouseEnter="OnIslandMouseEnter"
+                    MouseLeave="OnIslandMouseLeave"
+                    MouseLeftButtonDown="OnIslandClick"
+                    MouseWheel="OnIslandMouseWheel">
+                <Border.Effect>
+                    <DropShadowEffect x:Name="ShellShadow"
+                                      Color="Black"
+                                      BlurRadius="24"
+                                      ShadowDepth="4"
+                                      Direction="270"
+                                      Opacity="0.55"
+                                      RenderingBias="Performance" />
+                </Border.Effect>
+
+                <!-- Context Menu for Visibility, Privacy, and Preferences -->
+                <Border.ContextMenu>
+                    <ContextMenu x:Name="IslandContextMenu"
+                                 Background="#12131A"
+                                 Foreground="#F0F0F2"
+                                 BorderBrush="#30FFFFFF"
+                                 BorderThickness="1"
+                                 Opened="OnIslandContextMenuOpened"
+                                 Closed="OnIslandContextMenuClosed">
+                        <ContextMenu.Resources>
+                            <Style TargetType="MenuItem">
+                                <Setter Property="Background" Value="#12131A" />
+                                <Setter Property="Foreground" Value="#F0F0F2" />
+                                <Setter Property="FontFamily" Value="Segoe UI Variable Text" />
+                                <Setter Property="FontSize" Value="12" />
+                            </Style>
+                        </ContextMenu.Resources>
+
+                        <!-- Visibility Modes -->
+                        <MenuItem x:Name="MenuAutoHide10" Header="Smart Auto-Hide (10s delay)" IsCheckable="True" Click="OnMenuAutoHide10Click" />
+                        <MenuItem x:Name="MenuAutoHide5" Header="Smart Auto-Hide (5s delay)" IsCheckable="True" Click="OnMenuAutoHide5Click" />
+                        <MenuItem x:Name="MenuAlwaysVisible" Header="Always Visible" IsCheckable="True" Click="OnMenuAlwaysVisibleClick" />
+                        <MenuItem x:Name="MenuHiddenMode" Header="Hidden Mode" IsCheckable="True" Click="OnMenuHiddenModeClick" />
+
+                        <Separator Background="#2A2B36" />
+
+                        <!-- Microphone Privacy Controls -->
+                        <MenuItem x:Name="MenuMuteMic" Header="Mute Microphone" IsCheckable="True" Click="OnMenuMuteMicClick" />
+                        <MenuItem x:Name="MenuWakeWord" Header="Hey Buddy Wake Word" IsCheckable="True" Click="OnMenuWakeWordClick" />
+
+                        <Separator Background="#2A2B36" />
+
+                        <!-- Shortcut Info -->
+                        <MenuItem Header="Buddy Shortcut: Ctrl + Q" IsEnabled="False" />
+
+                        <Separator Background="#2A2B36" />
+
+                        <!-- Exit -->
+                        <MenuItem Header="Exit Dynamic Island" Click="OnMenuExitClick" />
+                    </ContextMenu>
+                </Border.ContextMenu>
+
+            <Grid>
+                <!-- Layer C: Soft Red Radial Inner Gradient (Clipped to continuous curvature) -->
+                <Border x:Name="InnerGradientOverlay"
+                        CornerRadius="18"
+                        HorizontalAlignment="Stretch"
+                        VerticalAlignment="Stretch"
+                        IsHitTestVisible="False"
+                        Opacity="0">
+                    <Border.Background>
+                        <RadialGradientBrush x:Name="InnerRedGradientBrush"
+                                             MappingMode="Absolute"
+                                             Center="84,18"
+                                             GradientOrigin="84,18"
+                                             RadiusX="130" RadiusY="130">
+                            <GradientStop Color="#00000000" Offset="0.0" />
+                            <GradientStop Color="#00000000" Offset="0.45" />
+                            <GradientStop Color="#00000000" Offset="0.72" />
+                        </RadialGradientBrush>
+                    </Border.Background>
+                </Border>
+
+                <!-- Content Grid with all state modules -->
+                <Grid x:Name="ContentGrid" ClipToBounds="True">
+                    <Grid.Clip>
+                        <RectangleGeometry x:Name="ContentGridClip" Rect="0,0,168,36" RadiusX="18" RadiusY="18" />
+                    </Grid.Clip>
+                    <!-- Resting Pill: Clock + Divider + Weather -->
+                    <controls:RestingPill x:Name="RestingSlot"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"
+                                          Visibility="Visible"
+                                          Opacity="1" />
+
+                    <!-- Calendar Deck -->
+                    <controls:CalendarDeck x:Name="CalendarSlot"
+                                           HorizontalAlignment="Center"
+                                           VerticalAlignment="Center"
+                                           Visibility="Collapsed"
+                                           Opacity="0" />
+
+                    <!-- Compact Music Pill -->
+                    <controls:CompactMusicPill x:Name="CompactMusicSlot"
+                                               HorizontalAlignment="Center"
+                                               VerticalAlignment="Center"
+                                               Visibility="Collapsed"
+                                               Opacity="0" />
+
+                    <!-- Expanded Music Deck -->
+                    <controls:MusicDeck x:Name="ExpandedMusicSlot"
+                                        HorizontalAlignment="Center"
+                                        VerticalAlignment="Center"
+                                        Visibility="Collapsed"
+                                        Opacity="0" />
+
+                    <!-- Voice Companion Deck -->
+                    <controls:CompanionVoiceDeck x:Name="VoiceSlot"
+                                                 HorizontalAlignment="Center"
+                                                 VerticalAlignment="Center"
+                                                 Visibility="Collapsed"
+                                                 Opacity="0" />
+
+                    <!-- Gaming Telemetry Chip -->
+                    <controls:GamingChip x:Name="GamingSlot"
+                                         HorizontalAlignment="Center"
+                                         VerticalAlignment="Center"
+                                         Visibility="Collapsed"
+                                         Opacity="0" />
+
+                    <!-- Temporary Volume HUD -->
+                    <controls:VolumeHud x:Name="VolumeSlot"
+                                        HorizontalAlignment="Center"
+                                        VerticalAlignment="Center"
+                                        Visibility="Collapsed"
+                                        Opacity="0" />
+
+                    <!-- LocalSend File Transfer Deck -->
+                    <controls:FileTransferDeck x:Name="FileTransferSlot"
+                                               HorizontalAlignment="Center"
+                                               VerticalAlignment="Center"
+                                               Visibility="Collapsed"
+                                               Opacity="0" />
+                </Grid>
+            </Grid>
+        </Border>
+    </Grid>
+</Grid>
+</Window>
