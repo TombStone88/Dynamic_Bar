@@ -60,6 +60,7 @@ namespace DynamicIsland.App.Services
         private static readonly Regex PoliteSuffixRegex = new(@"\s+(please|for me|now|right now|zara|yaar|bhai)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         private static readonly Regex LaunchCommandRegex = new(@"^(open|launch|start|run|go to|oh been|o been|oben|hope on)\s+(.+)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex SwitchCommandRegex = new(@"^(switch\s+to|switch\s+over\s+to|switch|focus|show|bring\s+up)\s+(.+)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex CloseCommandRegex = new(@"^(close|exit|terminate|kill)\s+(.+)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex SearchCommandRegex = new(@"^(search|find|lookup|look up)\s+(.+)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
@@ -109,8 +110,8 @@ namespace DynamicIsland.App.Services
                 CanonicalKey = "notepad",
                 DisplayName = "Notepad",
                 StandardNames = new[] { "notepad", "note pad" },
-                HighConfidencePhoneticVariations = new[] { "nodepad", "notepadd", "notepads", "not pad", "not paid" },
-                MediumConfidencePhoneticVariations = new[] { "notes" },
+                HighConfidencePhoneticVariations = new[] { "nodepad", "notepadd", "notepads", "not pad", "not paid", "not bad", "knot bad", "knot pad" },
+                MediumConfidencePhoneticVariations = Array.Empty<string>(),
                 Aliases = new[] { "text editor", "simple editor" }
             },
             new AppVocabularyEntry
@@ -478,7 +479,18 @@ namespace DynamicIsland.App.Services
                 return true;
             }
 
-            // 2. Window / App Closure Framing
+            // 2. Application Switch / Focus Framing
+            var switchMatch = SwitchCommandRegex.Match(clean);
+            if (switchMatch.Success)
+            {
+                commandType = "WindowSwitch";
+                string rawVerb = switchMatch.Groups[1].Value.ToLowerInvariant();
+                actionVerb = (rawVerb is "switch" or "switch over to" or "bring up") ? "switch to" : rawVerb;
+                subject = switchMatch.Groups[2].Value.Trim();
+                return true;
+            }
+
+            // 3. Window / App Closure Framing
             var closeMatch = CloseCommandRegex.Match(clean);
             if (closeMatch.Success)
             {
@@ -523,18 +535,39 @@ namespace DynamicIsland.App.Services
 
         private static AppMatchResult TryNormalizeApplicationName(string commandType, string actionVerb, string rawSubject)
         {
-            if (commandType != "ApplicationLaunch" && commandType != "WindowControl")
+            if (commandType != "ApplicationLaunch" && commandType != "WindowControl" && commandType != "WindowSwitch")
             {
                 return default;
             }
 
             string subject = rawSubject.Trim().ToLowerInvariant();
             subject = PoliteSuffixRegex.Replace(subject, "").Trim();
+            subject = Regex.Replace(subject, @"^(the|my|a|an)\s+", "").Trim();
 
-            string verb = (actionVerb is "start" or "run" or "go to") ? "open" : actionVerb;
-            if (string.IsNullOrEmpty(verb))
+            string verb;
+            if (commandType == "WindowSwitch")
             {
-                verb = commandType == "ApplicationLaunch" ? "open" : "close";
+                verb = (actionVerb is "switch" or "switch over to" or "bring up") ? "switch to" : actionVerb;
+                if (string.IsNullOrEmpty(verb))
+                {
+                    verb = "switch to";
+                }
+            }
+            else if (commandType == "WindowControl")
+            {
+                verb = (actionVerb is "exit" or "terminate" or "kill") ? "close" : actionVerb;
+                if (string.IsNullOrEmpty(verb))
+                {
+                    verb = "close";
+                }
+            }
+            else
+            {
+                verb = (actionVerb is "start" or "run" or "go to" or "oh been" or "o been" or "oben" or "hope on") ? "open" : actionVerb;
+                if (string.IsNullOrEmpty(verb))
+                {
+                    verb = "open";
+                }
             }
 
             foreach (var entry in Vocabulary)

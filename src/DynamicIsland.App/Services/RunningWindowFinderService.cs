@@ -57,6 +57,7 @@ namespace DynamicIsland.App.Services
         public static Action<RunningWindowInfo>? MockSwitchWindowHandler { get; set; }
         public static Func<RunningWindowInfo, bool>? MockCloseWindowHandler { get; set; }
         public static Func<RunningWindowInfo?>? MockForegroundWindowHandler { get; set; }
+        public static Func<int, System.Threading.Tasks.Task>? CloseDelayHandler { get; set; }
 
         public static readonly HashSet<string> ProtectedProcesses = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -86,6 +87,7 @@ namespace DynamicIsland.App.Services
             MockSwitchWindowHandler = null;
             MockCloseWindowHandler = null;
             MockForegroundWindowHandler = null;
+            CloseDelayHandler = null;
         }
 
         public void SetPreviouslyFocusedForTesting(RunningWindowInfo info)
@@ -489,19 +491,38 @@ namespace DynamicIsland.App.Services
             };
         }
 
+        private static async System.Threading.Tasks.Task DelayAsync(int ms)
+        {
+            if (CloseDelayHandler != null)
+            {
+                await CloseDelayHandler(ms).ConfigureAwait(false);
+            }
+            else
+            {
+                await System.Threading.Tasks.Task.Delay(ms).ConfigureAwait(false);
+            }
+        }
+
         /// <summary>
-        /// Gracefully closes an application window using WM_CLOSE.
-        /// Strictly blocks killing processes or closing system/protected processes.
+        /// Gracefully closes an application window.
+        /// Sends WM_CLOSE. If still present after ~1.5s, tries WM_SYSCOMMAND (SC_CLOSE) and CloseMainWindow().
+        /// Returns (true, "Closed") only if the window is gone; otherwise ("<app> is asking to save").
+        /// Never kills the process and never closes protected processes or Buddy itself.
         /// </summary>
-        public (bool Success, string Message) CloseWindowGracefully(RunningWindowInfo window)
+        public async System.Threading.Tasks.Task<(bool Success, string Message)> CloseWindowGracefullyAsync(RunningWindowInfo window)
         {
             if (window == null || window.Handle == IntPtr.Zero)
             {
                 return (false, "Invalid window target.");
             }
 
+            string appName = window.AppDisplayName ?? window.ProcessName;
+
             // Safety check: protect this app and core system processes
             if (window.ProcessId == (uint)Environment.ProcessId ||
+                string.Equals(window.ProcessName, Process.GetCurrentProcess().ProcessName, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(window.ProcessName, "DynamicIsland", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(window.ProcessName, "explorer", StringComparison.OrdinalIgnoreCase) ||
                 ProtectedProcesses.Contains(window.ProcessName))
             {
                 BuddyDiagnostics.Log("RunningWindowFinder", $"Blocked attempt to close protected process: '{window.ProcessName}'");
@@ -511,12 +532,91 @@ namespace DynamicIsland.App.Services
             if (MockCloseWindowHandler != null)
             {
                 bool ok = MockCloseWindowHandler(window);
-                return (ok, ok ? $"Closed {window.AppDisplayName ?? window.ProcessName}." : $"Failed to close {window.ProcessName}.");
+                return (ok, ok ? "Closed" : $"{appName} is asking to save");
             }
 
-            // Graceful close: Send WM_CLOSE message (never kill process)
-            bool posted = User32.PostMessage(window.Handle, User32.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
-            return (posted, posted ? $"Closed {window.AppDisplayName ?? window.ProcessName}." : $"Failed to close {window.ProcessName}.");
+            try
+            {
+                // 1. Send WM_CLOSE as now
+                BuddyDiagnostics.Log("RunningWindowFinder", $"Sending WM_CLOSE to HWND {window.Handle} (PID: {window.ProcessId}, {appName})");
+                User32.PostMessage(window.Handle, User32.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+
+                // Check in background task using await Task.Delay (poll every 100ms up to ~1.5s)
+                const int initialWaitMs = 1500;
+                const int pollIntervalMs = 100;
+                int elapsed = 0;
+                while (elapsed < initialWaitMs)
+                {
+                    if (!User32.IsWindow(window.Handle))
+                    {
+                        break;
+                    }
+                    await DelayAsync(pollIntervalMs).ConfigureAwait(false);
+                    elapsed += pollIntervalMs;
+                }
+
+                // If the window is still present after about 1.5 seconds, try WM_SYSCOMMAND with SC_CLOSE, then CloseMainWindow()
+                if (User32.IsWindow(window.Handle))
+                {
+                    BuddyDiagnostics.Log("RunningWindowFinder", $"Window {window.Handle} still open after 1.5s; attempting WM_SYSCOMMAND/SC_CLOSE and CloseMainWindow()");
+                    User32.PostMessage(window.Handle, User32.WM_SYSCOMMAND, (IntPtr)User32.SC_CLOSE, IntPtr.Zero);
+
+                    try
+                    {
+                        using var proc = Process.GetProcessById((int)window.ProcessId);
+                        proc.CloseMainWindow();
+                    }
+                    catch (Exception ex)
+                    {
+                        BuddyDiagnostics.Log("RunningWindowFinder", $"CloseMainWindow error for PID {window.ProcessId}: {ex.Message}");
+                    }
+
+                    int secondWaitElapsed = 0;
+                    while (secondWaitElapsed < 1000)
+                    {
+                        if (!User32.IsWindow(window.Handle))
+                        {
+                            break;
+                        }
+                        await DelayAsync(pollIntervalMs).ConfigureAwait(false);
+                        secondWaitElapsed += pollIntervalMs;
+                    }
+                }
+
+                // 3. Say "Closed" only if the window is actually gone. If it is still open, say "<app> is asking to save".
+                bool isGone = !User32.IsWindow(window.Handle);
+                BuddyDiagnostics.Log("RunningWindowFinder", $"Close outcome for {appName} (HWND {window.Handle}): isGone={isGone}");
+
+                if (isGone)
+                {
+                    return (true, "Closed");
+                }
+                else
+                {
+                    return (false, $"{appName} is asking to save");
+                }
+            }
+            catch (Exception ex)
+            {
+                BuddyDiagnostics.Log("RunningWindowFinder", $"Exception in CloseWindowGracefullyAsync for {appName}: {ex.Message}");
+                return (false, $"{appName} is asking to save");
+            }
+        }
+
+        /// <summary>
+        /// Synchronous wrapper for closing a window.
+        /// </summary>
+        public (bool Success, string Message) CloseWindowGracefully(RunningWindowInfo window)
+        {
+            try
+            {
+                return System.Threading.Tasks.Task.Run(() => CloseWindowGracefullyAsync(window)).GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                BuddyDiagnostics.Log("RunningWindowFinder", $"Error in CloseWindowGracefully: {ex.Message}");
+                return (false, "Failed to close window.");
+            }
         }
 
         /// <summary>

@@ -94,36 +94,41 @@ class WhisperRequestHandler(BaseHTTPRequestHandler):
             pass
 
     def _log_debug_audio(self, audio_bytes, raw_text, confidence):
-        if os.environ.get("BUDDY_DEBUG_AUDIO") != "1":
-            return
         try:
-            debug_dir = os.path.abspath("debug_audio")
-            os.makedirs(debug_dir, exist_ok=True)
-            ts_str = time.strftime("%Y%m%d_%H%M%S")
-            ts_ms = int(time.time() * 1000)
-            wav_filename = f"audio_{ts_str}_{ts_ms % 1000:03d}.wav"
-            wav_path = os.path.join(debug_dir, wav_filename)
-            with wave.open(wav_path, "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(16000)
-                wf.writeframes(audio_bytes)
+            if os.environ.get("BUDDY_DEBUG_AUDIO") == "1":
+                try:
+                    debug_dir = os.path.abspath("debug_audio")
+                    os.makedirs(debug_dir, exist_ok=True)
+                    ts_str = time.strftime("%Y%m%d_%H%M%S")
+                    ts_ms = int(time.time() * 1000)
+                    wav_filename = f"audio_{ts_str}_{ts_ms % 1000:03d}.wav"
+                    wav_path = os.path.join(debug_dir, wav_filename)
+                    with wave.open(wav_path, "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(16000)
+                        wf.writeframes(audio_bytes)
+                except Exception:
+                    pass
 
-            csv_path = os.path.abspath("debug_log.csv")
-            file_exists = os.path.exists(csv_path)
-            normalized_text = self.headers.get("X-Normalized-Text", "none")
-            action = self.headers.get("X-Action", "none")
-            app_heard = self.headers.get("X-App-Heard", "none")
-            app_matched = self.headers.get("X-App-Matched", "none")
-            match_score = self.headers.get("X-Match-Score", "none")
-            timestamp_iso = time.strftime("%Y-%m-%d %H:%M:%S")
-            with open(csv_path, "a", newline="", encoding="utf-8") as f:
-                writer = csv.writer(f)
-                if not file_exists:
-                    writer.writerow(["timestamp", "raw_text", "confidence", "normalized_text", "action", "app_heard", "app_matched", "match_score"])
-                writer.writerow([timestamp_iso, raw_text, round(confidence, 3), normalized_text, action, app_heard, app_matched, match_score])
-        except Exception as debug_ex:
-            print(f"[WhisperService] Debug logging error: {debug_ex}", flush=True)
+            try:
+                csv_path = os.path.abspath("debug_log.csv")
+                file_exists = os.path.exists(csv_path)
+                normalized_text = self.headers.get("X-Normalized-Text", "none")
+                action = self.headers.get("X-Action", "none")
+                app_heard = self.headers.get("X-App-Heard", "none")
+                app_matched = self.headers.get("X-App-Matched", "none")
+                match_score = self.headers.get("X-Match-Score", "none")
+                timestamp_iso = time.strftime("%Y-%m-%d %H:%M:%S")
+                with open(csv_path, "a", newline="", encoding="utf-8") as f:
+                    writer = csv.writer(f)
+                    if not file_exists:
+                        writer.writerow(["timestamp", "raw_text", "confidence", "normalized_text", "action", "app_heard", "app_matched", "match_score"])
+                    writer.writerow([timestamp_iso, raw_text, round(confidence, 3), normalized_text, action, app_heard, app_matched, match_score])
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     def do_GET(self):
         if self.path in ("/health", "/status"):

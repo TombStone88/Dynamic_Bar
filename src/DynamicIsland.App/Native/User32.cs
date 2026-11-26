@@ -60,6 +60,22 @@ namespace DynamicIsland.App.Native
         public const int SM_CXSCREEN = 0;
         public const int SM_CYSCREEN = 1;
 
+        // Process security & access rights
+        public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        public const uint TOKEN_QUERY = 0x0008;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr OpenProcess(uint processAccess, bool bInheritHandle, uint processId);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        public static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        public static extern bool GetTokenInformation(IntPtr TokenHandle, int TokenInformationClass, IntPtr TokenInformation, uint TokenInformationLength, out uint ReturnLength);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr hObject);
+
         // SetWindowPos Flags
         public const uint SWP_NOSIZE = 0x0001;
         public const uint SWP_NOMOVE = 0x0002;
@@ -103,6 +119,8 @@ namespace DynamicIsland.App.Native
         public static extern bool SetForegroundWindow(IntPtr hWnd);
 
         public const uint WM_CLOSE = 0x0010;
+        public const uint WM_SYSCOMMAND = 0x0112;
+        public const int SC_CLOSE = 0xF060;
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
@@ -273,19 +291,26 @@ namespace DynamicIsland.App.Native
         public const ushort VK_F5 = 0x74;
 
         public static Action<ushort[]>? KeyCombinationHandler { get; set; }
+        public static Func<ushort[], (uint Sent, int LastError)>? KeyCombinationResultHandler { get; set; }
 
         /// <summary>
         /// Sends a combination of keys (e.g. Ctrl+T, Ctrl+Shift+W) to the foreground window.
         /// Keys are pressed in order and released in reverse order.
+        /// Returns the number of events inserted into the keyboard input stream and GetLastError.
         /// </summary>
-        public static void SendKeyCombination(params ushort[] keys)
+        public static (uint Sent, int LastError) SendKeyCombination(params ushort[] keys)
         {
-            if (keys == null || keys.Length == 0) return;
+            if (keys == null || keys.Length == 0) return (0, 0);
+
+            if (KeyCombinationResultHandler != null)
+            {
+                return KeyCombinationResultHandler(keys);
+            }
 
             if (KeyCombinationHandler != null)
             {
                 KeyCombinationHandler(keys);
-                return;
+                return ((uint)(keys.Length * 2), 0);
             }
 
             var inputs = new INPUT[keys.Length * 2];
@@ -328,7 +353,10 @@ namespace DynamicIsland.App.Native
                 };
             }
 
-            SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+            int cbSize = Marshal.SizeOf<INPUT>();
+            uint sent = SendInput((uint)inputs.Length, inputs, cbSize);
+            int lastErr = sent == (uint)inputs.Length ? 0 : Marshal.GetLastWin32Error();
+            return (sent, lastErr);
         }
 
         /// <summary>

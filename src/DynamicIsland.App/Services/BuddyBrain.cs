@@ -166,30 +166,48 @@ namespace DynamicIsland.App.Services
                         string targetToClose = _pendingTarget;
                         ClearPendingConfirmation();
 
-                        BuddyDiagnostics.Log("BuddyBrain", $"User confirmed action: close {targetToClose}");
-                        reportProgress(new BrainProgress
+                        try
                         {
-                            State = BrainState.Executing,
-                            StatusHeader = "EXECUTING",
-                            DisplayText = $"Closing {targetToClose}...",
-                            ResultText = "Executing confirmed action..."
-                        });
+                            BuddyDiagnostics.Log("BuddyBrain", $"User confirmed action: close {targetToClose}");
+                            reportProgress(new BrainProgress
+                            {
+                                State = BrainState.Executing,
+                                StatusHeader = "EXECUTING",
+                                DisplayText = $"Closing {targetToClose}...",
+                                ResultText = "Executing confirmed action..."
+                            });
 
-                        var toolSw = Stopwatch.StartNew();
-                        var confirmResult = WindowsToolRegistry.ExecuteConfirmedClose(targetToClose);
-                        toolSw.Stop();
+                            var toolSw = Stopwatch.StartNew();
+                            var confirmResult = await WindowsToolRegistry.ExecuteConfirmedCloseAsync(targetToClose).ConfigureAwait(false);
+                            toolSw.Stop();
 
-                        overallSw.Stop();
-                        BuddyDiagnostics.Log("BuddyBrain", $"Confirmed action completed in {toolSw.ElapsedMilliseconds}ms. Result: '{confirmResult.ResultMessage}'");
-                        Debug.WriteLine($"[BuddyPerf] Mode: ConfirmedClose | Speech: {speechMs}ms | Tool: {toolSw.ElapsedMilliseconds}ms | Total: {overallSw.ElapsedMilliseconds}ms");
+                            overallSw.Stop();
+                            BuddyDiagnostics.Log("BuddyBrain", $"Confirmed action completed in {toolSw.ElapsedMilliseconds}ms. Result: '{confirmResult.ResultMessage}'");
+                            Debug.WriteLine($"[BuddyPerf] Mode: ConfirmedClose | Speech: {speechMs}ms | Tool: {toolSw.ElapsedMilliseconds}ms | Total: {overallSw.ElapsedMilliseconds}ms");
 
-                        reportProgress(new BrainProgress
+                            reportProgress(new BrainProgress
+                            {
+                                State = BrainState.Completed,
+                                StatusHeader = "COMPLETED",
+                                DisplayText = confirmResult.ResultMessage,
+                                ResultText = confirmResult.ResultMessage
+                            });
+                        }
+                        catch (Exception ex)
                         {
-                            State = BrainState.Completed,
-                            StatusHeader = "COMPLETED",
-                            DisplayText = confirmResult.ResultMessage,
-                            ResultText = confirmResult.ResultMessage
-                        });
+                            BuddyDiagnostics.Log("BuddyBrain", $"Exception during confirmed close: {ex.Message}");
+                            reportProgress(new BrainProgress
+                            {
+                                State = BrainState.Completed,
+                                StatusHeader = "COMPLETED",
+                                DisplayText = $"Failed to close {targetToClose}.",
+                                ResultText = $"Failed to close {targetToClose}."
+                            });
+                        }
+                        finally
+                        {
+                            ClearPendingConfirmation();
+                        }
                         return;
                     }
                     else
@@ -252,24 +270,26 @@ namespace DynamicIsland.App.Services
             }
 
             // 2.1 Browser Tab Commands (Active only when foreground window is a browser)
-            if (BrowserTabService.TryExecuteBrowserCommand(effectiveSpeech, out bool browserHandled, out string browserMsg, out string shortcutSent) ||
-                BrowserTabService.TryExecuteBrowserCommand(userSpeech, out browserHandled, out browserMsg, out shortcutSent))
+            var (isBrowserCmd, browserHandled, browserMsg, shortcutSent) = await BrowserTabService.TryExecuteBrowserCommandAsync(effectiveSpeech);
+            if (!isBrowserCmd)
             {
-                if (browserHandled)
-                {
-                    overallSw.Stop();
-                    BuddyDiagnostics.Log("BuddyBrain", $"[BrowserTab] Command executed. Result: '{browserMsg}' (Shortcut: {shortcutSent})");
-                    BuddyDiagnostics.LogDebugCsv(userSpeech, effectiveSpeech, "browser_tab", effectiveSpeech, shortcutSent, shortcutSent == "none" ? null : 1.0);
+                (isBrowserCmd, browserHandled, browserMsg, shortcutSent) = await BrowserTabService.TryExecuteBrowserCommandAsync(userSpeech);
+            }
 
-                    reportProgress(new BrainProgress
-                    {
-                        State = BrainState.Completed,
-                        StatusHeader = "COMPLETED",
-                        DisplayText = $"\"{userSpeech}\"",
-                        ResultText = browserMsg
-                    });
-                    return;
-                }
+            if (isBrowserCmd && browserHandled)
+            {
+                overallSw.Stop();
+                BuddyDiagnostics.Log("BuddyBrain", $"[BrowserTab] Command executed. Result: '{browserMsg}' (Shortcut: {shortcutSent})");
+                BuddyDiagnostics.LogDebugCsv(userSpeech, effectiveSpeech, "browser_tab", effectiveSpeech, shortcutSent, shortcutSent == "none" ? null : 1.0);
+
+                reportProgress(new BrainProgress
+                {
+                    State = BrainState.Completed,
+                    StatusHeader = "COMPLETED",
+                    DisplayText = $"\"{userSpeech}\"",
+                    ResultText = browserMsg
+                });
+                return;
             }
 
             // Prepare normalized clean speech without polite prefixes/suffixes for window commands

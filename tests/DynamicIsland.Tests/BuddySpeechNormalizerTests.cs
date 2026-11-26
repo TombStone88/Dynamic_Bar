@@ -110,6 +110,12 @@ namespace DynamicIsland.Tests
         [InlineData("tell me a joke about computers")]
         [InlineData("who was the crown prince")]
         [InlineData("how do you do")]
+        [InlineData("that's not bad")]
+        [InlineData("this is not bad")]
+        [InlineData("not bad at all")]
+        [InlineData("it is knot bad")]
+        [InlineData("he used a not pad to sketch")]
+        [InlineData("tied a knot pad")]
         public void ConversationalSpeech_IsNeverModifiedByPhoneticRules(string conversationalSentence)
         {
             var result = BuddySpeechNormalizer.Normalize(conversationalSentence);
@@ -119,6 +125,118 @@ namespace DynamicIsland.Tests
             Assert.Equal(CorrectionConfidenceLevel.None, result.CorrectionConfidence);
             Assert.False(result.RequiresClarification);
             Assert.Equal("Conversation", result.DetectedIntent);
+        }
+
+        // ── Notepad Voice Recognition Variants ──────────────────────────────
+        [Theory]
+        // Open Notepad variants
+        [InlineData("open not bad", "open notepad")]
+        [InlineData("open knot bad", "open notepad")]
+        [InlineData("open not pad", "open notepad")]
+        [InlineData("open knot pad", "open notepad")]
+        [InlineData("open Notepad", "open notepad")]
+        [InlineData("launch not bad", "launch notepad")]
+        [InlineData("please open knot bad", "open notepad")]
+        // Switch to Notepad variants
+        [InlineData("switch to not bad", "switch to notepad")]
+        [InlineData("switch to knot bad", "switch to notepad")]
+        [InlineData("switch to not pad", "switch to notepad")]
+        [InlineData("switch to knot pad", "switch to notepad")]
+        [InlineData("switch to Notepad", "switch to notepad")]
+        [InlineData("focus not bad", "focus notepad")]
+        [InlineData("focus knot bad", "focus notepad")]
+        // Close Notepad variants
+        [InlineData("close not bad", "close notepad")]
+        [InlineData("close knot bad", "close notepad")]
+        [InlineData("close not pad", "close notepad")]
+        [InlineData("close knot pad", "close notepad")]
+        [InlineData("close Notepad", "close notepad")]
+        [InlineData("close knot bad please", "close notepad")]
+        public void NotepadVariants_InCommandContext_NormalizeToNotepad(string input, string expected)
+        {
+            var result = BuddySpeechNormalizer.Normalize(input);
+
+            Assert.Equal(expected, result.NormalizedTranscript);
+            Assert.Equal("notepad", result.DetectedAppKey);
+            Assert.Equal(CorrectionConfidenceLevel.High, result.CorrectionConfidence);
+            Assert.False(result.RequiresClarification);
+        }
+
+        [Theory]
+        [InlineData("that's not bad")]
+        [InlineData("this is not bad")]
+        [InlineData("not bad at all")]
+        [InlineData("it's knot bad")]
+        [InlineData("he tied a knot pad")]
+        [InlineData("that was not bad")]
+        [InlineData("i think it is knot bad")]
+        public void NotepadVariants_InConversationalContext_RemainUnchanged(string input)
+        {
+            var result = BuddySpeechNormalizer.Normalize(input);
+
+            Assert.Equal(input, result.NormalizedTranscript);
+            Assert.False(result.WasModified);
+            Assert.Equal("Conversation", result.DetectedIntent);
+            Assert.Null(result.DetectedAppKey);
+        }
+
+        [Fact]
+        public async Task NotepadVariants_EndToEnd_OpenNotepadExecutesFastPath()
+        {
+            var brain = new BuddyBrain();
+            var states = new System.Collections.Generic.List<BrainProgress>();
+
+            await brain.ProcessSpeechAsync("open not bad", p => states.Add(p));
+
+            Assert.Contains(states, s => s.State == BrainState.Executing && s.ResultText == "Launching Notepad...");
+        }
+
+        [Fact]
+        public async Task NotepadVariants_EndToEnd_SwitchToNotepadExecutesSwitch()
+        {
+            var win = new RunningWindowInfo
+            {
+                Handle = new IntPtr(5555),
+                Title = "Untitled - Notepad",
+                ProcessName = "notepad",
+                ProcessId = 5555,
+                ZOrderIndex = 0
+            };
+
+            RunningWindowFinderService.MockWindowsHandler = () => new System.Collections.Generic.List<RunningWindowInfo> { win };
+            RunningWindowInfo? switchedWin = null;
+            RunningWindowFinderService.MockSwitchWindowHandler = w => switchedWin = w;
+
+            var brain = new BuddyBrain();
+            var states = new System.Collections.Generic.List<BrainProgress>();
+
+            await brain.ProcessSpeechAsync("switch to knot bad", p => states.Add(p));
+
+            Assert.NotNull(switchedWin);
+            Assert.Equal(new IntPtr(5555), switchedWin.Handle);
+            Assert.Contains(states, s => s.State == BrainState.Completed && s.ResultText != null && s.ResultText.Contains("Switched to notepad"));
+        }
+
+        [Fact]
+        public async Task NotepadVariants_EndToEnd_CloseNotepadAsksConfirmation()
+        {
+            var win = new RunningWindowInfo
+            {
+                Handle = new IntPtr(5556),
+                Title = "Untitled - Notepad",
+                ProcessName = "notepad",
+                ProcessId = 5556,
+                ZOrderIndex = 0
+            };
+
+            RunningWindowFinderService.MockWindowsHandler = () => new System.Collections.Generic.List<RunningWindowInfo> { win };
+
+            var brain = new BuddyBrain();
+            var states = new System.Collections.Generic.List<BrainProgress>();
+
+            await brain.ProcessSpeechAsync("close not bad", p => states.Add(p));
+
+            Assert.Contains(states, s => s.State == BrainState.AwaitingConfirmation && s.DisplayText.Contains("Close notepad?", StringComparison.OrdinalIgnoreCase));
         }
 
         // ── Safe Autocorrection (Ambiguity Triggers Clarification) ────────────

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
@@ -415,6 +416,103 @@ namespace DynamicIsland.Tests
             Assert.Contains(states, s => s.State == BrainState.Completed && s.ResultText != null && s.ResultText.Contains("Cannot close system process"));
         }
 
+        [Fact]
+        public async Task CloseApp_WhenWindowStillOpen_SaysAppIsAskingToSave()
+        {
+            WindowsToolRegistry.ConfirmedCloseHandler = null;
+            RunningWindowFinderService.CloseDelayHandler = ms => Task.CompletedTask;
+            try
+            {
+                var win = new RunningWindowInfo
+                {
+                    Handle = new IntPtr(7777),
+                    Title = "Untitled - Notepad",
+                    ProcessName = "notepad",
+                    ProcessId = 7777,
+                    ZOrderIndex = 0
+                };
+
+                RunningWindowFinderService.MockWindowsHandler = () => new List<RunningWindowInfo> { win };
+                // Simulate window remaining open (e.g. asking to save)
+                RunningWindowFinderService.MockCloseWindowHandler = _ => false;
+
+                var brain = new BuddyBrain();
+                var states = new List<BrainProgress>();
+
+                await brain.ProcessSpeechAsync("close notepad", p => states.Add(p));
+                states.Clear();
+                await brain.ProcessSpeechAsync("yes", p => states.Add(p));
+
+                Assert.Contains(states, s => s.State == BrainState.Completed && s.ResultText == "notepad is asking to save");
+            }
+            finally
+            {
+                WindowsToolRegistry.ConfirmedCloseHandler = app => new ToolExecutionResult(true, $"Closed {app} (mocked).");
+                RunningWindowFinderService.CloseDelayHandler = null;
+            }
+        }
+
+        [Fact]
+        public async Task CloseApp_WhenWindowClosed_SaysClosed()
+        {
+            WindowsToolRegistry.ConfirmedCloseHandler = null;
+            RunningWindowFinderService.CloseDelayHandler = ms => Task.CompletedTask;
+            try
+            {
+                var win = new RunningWindowInfo
+                {
+                    Handle = new IntPtr(7778),
+                    Title = "Calculator",
+                    ProcessName = "calculator",
+                    ProcessId = 7778,
+                    ZOrderIndex = 0
+                };
+
+                RunningWindowFinderService.MockWindowsHandler = () => new List<RunningWindowInfo> { win };
+                RunningWindowFinderService.MockCloseWindowHandler = _ => true;
+
+                var brain = new BuddyBrain();
+                var states = new List<BrainProgress>();
+
+                await brain.ProcessSpeechAsync("close calculator", p => states.Add(p));
+                states.Clear();
+                await brain.ProcessSpeechAsync("yes", p => states.Add(p));
+
+                Assert.Contains(states, s => s.State == BrainState.Completed && s.ResultText == "Closed");
+            }
+            finally
+            {
+                WindowsToolRegistry.ConfirmedCloseHandler = app => new ToolExecutionResult(true, $"Closed {app} (mocked).");
+                RunningWindowFinderService.CloseDelayHandler = null;
+            }
+        }
+
+        [Fact]
+        public async Task CloseApp_BuddyProcessItself_CannotBeClosed()
+        {
+            var myPid = (uint)Environment.ProcessId;
+            var myProc = Process.GetCurrentProcess().ProcessName;
+
+            var win = new RunningWindowInfo
+            {
+                Handle = new IntPtr(9999),
+                Title = "Buddy",
+                ProcessName = myProc,
+                ProcessId = myPid,
+                ZOrderIndex = 0
+            };
+
+            RunningWindowFinderService.MockWindowsHandler = () => new List<RunningWindowInfo> { win };
+
+            var brain = new BuddyBrain();
+            var states = new List<BrainProgress>();
+
+            await brain.ProcessSpeechAsync($"close {myProc}", p => states.Add(p));
+
+            Assert.DoesNotContain(states, s => s.State == BrainState.AwaitingConfirmation);
+            Assert.Contains(states, s => s.State == BrainState.Completed && s.ResultText != null && s.ResultText.Contains($"Cannot close system process {myProc}"));
+        }
+
         // ────────────────────────────────────────────────────────────────────
         // 4. Browser Tab Commands & Shortcuts
         // ────────────────────────────────────────────────────────────────────
@@ -502,7 +600,51 @@ namespace DynamicIsland.Tests
             Assert.Equal(new ushort[] { User32.VK_CONTROL, User32.VK_W }, sentKeys);
             // No confirmation prompt for "close tab"
             Assert.DoesNotContain(states, s => s.State == BrainState.AwaitingConfirmation);
-            Assert.Contains(states, s => s.State == BrainState.Completed);
+            Assert.Contains(states, s => s.State == BrainState.Completed && s.ResultText == "Done");
+        }
+
+        [Fact]
+        public async Task BrowserTab_WhenSendInputAcceptsAllEvents_SaysDone()
+        {
+            BrowserTabService.ForegroundBrowserProcessHandler = () => "chrome";
+            User32.KeyCombinationResultHandler = keys => ((uint)(keys.Length * 2), 0);
+
+            var brain = new BuddyBrain();
+            var states = new List<BrainProgress>();
+
+            await brain.ProcessSpeechAsync("new tab", p => states.Add(p));
+
+            Assert.Contains(states, s => s.State == BrainState.Completed && s.ResultText == "Done");
+        }
+
+        [Fact]
+        public async Task BrowserTab_WhenBrowserProcessElevated_SaysBrowserRunningAsAdministrator()
+        {
+            BrowserTabService.ForegroundBrowserProcessHandler = () => "chrome";
+            BrowserTabService.IsBrowserElevatedHandler = () => true;
+
+            var brain = new BuddyBrain();
+            var states = new List<BrainProgress>();
+
+            await brain.ProcessSpeechAsync("new tab", p => states.Add(p));
+
+            Assert.Contains(states, s => s.State == BrainState.Completed && s.ResultText == "Browser is running as administrator, can't send keys");
+        }
+
+        [Fact]
+        public async Task BrowserTab_WhenSendInputFails_DoesNotSayDone()
+        {
+            BrowserTabService.ForegroundBrowserProcessHandler = () => "chrome";
+            // Simulate SendInput failure (returns 0 events sent)
+            User32.KeyCombinationResultHandler = keys => (0, 5);
+
+            var brain = new BuddyBrain();
+            var states = new List<BrainProgress>();
+
+            await brain.ProcessSpeechAsync("close tab", p => states.Add(p));
+
+            Assert.DoesNotContain(states, s => s.State == BrainState.Completed && s.ResultText == "Done");
+            Assert.Contains(states, s => s.State == BrainState.Completed && s.ResultText == "Failed to send keys to browser.");
         }
 
         // ────────────────────────────────────────────────────────────────────

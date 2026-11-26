@@ -473,7 +473,7 @@ namespace DynamicIsland.App.Services
                 content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
 
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                cts.CancelAfter(TimeSpan.FromSeconds(30));
+                cts.CancelAfter(TimeSpan.FromSeconds(15));
 
                 var sw = Stopwatch.StartNew();
                 using var response = await HttpClient.PostAsync(url, content, cts.Token).ConfigureAwait(false);
@@ -493,6 +493,11 @@ namespace DynamicIsland.App.Services
                     $"Transcribed ({sw.ElapsedMilliseconds}ms, {pcmAudioBytes.Length} bytes): \"{result?.Text}\" (Conf: {result?.Confidence:F2}, Logprob: {result?.AvgLogprob:F2}, Uncertain: {result?.IsUncertain})");
 
                 return result;
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                BuddyDiagnostics.Log("FasterWhisper", "Transcribe timed out (Whisper request timeout).");
+                throw new TimeoutException("Whisper request timed out.");
             }
             catch (Exception ex)
             {

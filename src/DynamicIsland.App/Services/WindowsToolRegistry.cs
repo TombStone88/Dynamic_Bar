@@ -868,7 +868,7 @@ namespace DynamicIsland.App.Services
             }
         }
 
-        public static ToolExecutionResult ExecuteConfirmedClose(string targetApp)
+        public static async Task<ToolExecutionResult> ExecuteConfirmedCloseAsync(string targetApp)
         {
             if (string.IsNullOrWhiteSpace(targetApp))
                 return new ToolExecutionResult(false, "Cannot close application without a valid application name.");
@@ -877,6 +877,8 @@ namespace DynamicIsland.App.Services
 
             // Safety check: protect this app and core system processes
             if (RunningWindowFinderService.ProtectedProcesses.Contains(targetTrimmed) ||
+                string.Equals(targetTrimmed, "explorer", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(targetTrimmed, "DynamicIsland", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(targetTrimmed, Process.GetCurrentProcess().ProcessName, StringComparison.OrdinalIgnoreCase))
             {
                 BuddyDiagnostics.Log("WindowsToolRegistry", $"Ignoring request to close protected process '{targetTrimmed}'.");
@@ -889,30 +891,51 @@ namespace DynamicIsland.App.Services
                 if (mock != null) return mock;
             }
 
-            // Special handling for "current window", "this", "this window", "this app"
-            if (targetTrimmed.Equals("current window", StringComparison.OrdinalIgnoreCase) ||
-                targetTrimmed.Equals("active window", StringComparison.OrdinalIgnoreCase) ||
-                targetTrimmed.Equals("this", StringComparison.OrdinalIgnoreCase) ||
-                targetTrimmed.Equals("this window", StringComparison.OrdinalIgnoreCase) ||
-                targetTrimmed.Equals("this app", StringComparison.OrdinalIgnoreCase))
+            try
             {
-                var fg = RunningWindowFinderService.Instance.GetCurrentForegroundApp();
-                if (fg != null)
+                // Special handling for "current window", "this", "this window", "this app"
+                if (targetTrimmed.Equals("current window", StringComparison.OrdinalIgnoreCase) ||
+                    targetTrimmed.Equals("active window", StringComparison.OrdinalIgnoreCase) ||
+                    targetTrimmed.Equals("this", StringComparison.OrdinalIgnoreCase) ||
+                    targetTrimmed.Equals("this window", StringComparison.OrdinalIgnoreCase) ||
+                    targetTrimmed.Equals("this app", StringComparison.OrdinalIgnoreCase))
                 {
-                    var closeRes = RunningWindowFinderService.Instance.CloseWindowGracefully(fg);
+                    var fg = RunningWindowFinderService.Instance.GetCurrentForegroundApp();
+                    if (fg != null)
+                    {
+                        var closeRes = await RunningWindowFinderService.Instance.CloseWindowGracefullyAsync(fg).ConfigureAwait(false);
+                        return new ToolExecutionResult(closeRes.Success, closeRes.Message);
+                    }
+                    return new ToolExecutionResult(false, "No active window could be closed.");
+                }
+
+                var lookup = RunningWindowFinderService.Instance.FindMatchingWindows(targetTrimmed);
+                if (lookup.ResultType == WindowMatchResultType.SingleBestMatch && lookup.MatchedWindow != null)
+                {
+                    var closeRes = await RunningWindowFinderService.Instance.CloseWindowGracefullyAsync(lookup.MatchedWindow).ConfigureAwait(false);
                     return new ToolExecutionResult(closeRes.Success, closeRes.Message);
                 }
-                return new ToolExecutionResult(false, "No active window could be closed.");
-            }
 
-            var lookup = RunningWindowFinderService.Instance.FindMatchingWindows(targetTrimmed);
-            if (lookup.ResultType == WindowMatchResultType.SingleBestMatch && lookup.MatchedWindow != null)
+                return new ToolExecutionResult(false, $"Could not find open window for '{targetTrimmed}'.");
+            }
+            catch (Exception ex)
             {
-                var closeRes = RunningWindowFinderService.Instance.CloseWindowGracefully(lookup.MatchedWindow);
-                return new ToolExecutionResult(closeRes.Success, closeRes.Message);
+                BuddyDiagnostics.Log("WindowsToolRegistry", $"Exception in ExecuteConfirmedCloseAsync: {ex.Message}");
+                return new ToolExecutionResult(false, $"Failed to close {targetTrimmed}.");
             }
+        }
 
-            return new ToolExecutionResult(false, $"Could not find open window for '{targetTrimmed}'.");
+        public static ToolExecutionResult ExecuteConfirmedClose(string targetApp)
+        {
+            try
+            {
+                return Task.Run(() => ExecuteConfirmedCloseAsync(targetApp)).GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                BuddyDiagnostics.Log("WindowsToolRegistry", $"Exception in ExecuteConfirmedClose: {ex.Message}");
+                return new ToolExecutionResult(false, $"Failed to close {targetApp}.");
+            }
         }
 
         private static IntPtr FindWindowByApp(string target)

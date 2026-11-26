@@ -30,6 +30,12 @@ namespace DynamicIsland.App.Services
         /// <summary>Raised when the listening state changes.</summary>
         public event Action<bool>? ListeningStateChanged;
 
+        /// <summary>Raised when voice activity (speech) is first detected in the incoming audio.</summary>
+        public event Action? SpeechDetected;
+
+        /// <summary>Raised when the Faster-Whisper request times out.</summary>
+        public event Action? WhisperTimeoutOccurred;
+
         // ── State ───────────────────────────────────────────────────────────
         private readonly object _modelLock = new();
         private readonly object _audioLock = new();
@@ -52,8 +58,13 @@ namespace DynamicIsland.App.Services
         private long _activeSessionId;
 
         private DateTime _lastSpeechTime = DateTime.MinValue;
-        private const double VoiceActivityRmsThreshold = 180.0;
+        private const double VoiceActivityRmsThreshold = 60.0;
         private static readonly TimeSpan TrailingSilenceToFinalize = TimeSpan.FromMilliseconds(500);
+
+        private int _utteranceChunkCount;
+        private double _utteranceRmsSum;
+        private double _utteranceMaxRms;
+        private double _utteranceMinRms = double.MaxValue;
 
         public bool IsListening => _isListening;
         public WhisperTranscribeResponse? LastWhisperResponse { get; set; }
@@ -141,6 +152,11 @@ namespace DynamicIsland.App.Services
                 _hasDetectedSpeech = false;
                 _lastSpeechTime = DateTime.MinValue;
                 _isTranscribing = false;
+
+                _utteranceChunkCount = 0;
+                _utteranceRmsSum = 0;
+                _utteranceMaxRms = 0;
+                _utteranceMinRms = double.MaxValue;
             }
 
             SetListeningState(true);
@@ -158,9 +174,18 @@ namespace DynamicIsland.App.Services
             long sessionId = 0;
             CancellationToken ct = CancellationToken.None;
 
+            int chunkCount;
+            double avgRms, maxRms;
+            bool speechDetected;
+
             lock (_audioLock)
             {
-                if (_hasDetectedSpeech && _audioAccumulator.Length >= 3200 && !_isTranscribing)
+                chunkCount = _utteranceChunkCount;
+                avgRms = chunkCount > 0 ? (_utteranceRmsSum / chunkCount) : 0.0;
+                maxRms = _utteranceMaxRms;
+                speechDetected = _hasDetectedSpeech;
+
+                if (_audioAccumulator.Length >= 3200 && !_isTranscribing)
                 {
                     _isTranscribing = true;
                     pcmBytesToFinalize = _audioAccumulator.ToArray();
@@ -171,6 +196,14 @@ namespace DynamicIsland.App.Services
             }
 
             SetListeningState(false);
+            if (chunkCount == 0)
+            {
+                BuddyDiagnostics.Log("VoiceEngine", $"[UtteranceAudio] Session {_activeSessionId}: 0 audio chunks reached VoiceEngine!");
+            }
+            else
+            {
+                BuddyDiagnostics.Log("VoiceEngine", $"[UtteranceAudio] Session {_activeSessionId} stopped: {chunkCount} chunks, Avg RMS={avgRms:F1}, Max RMS={maxRms:F1}, SpeechDetected={speechDetected}");
+            }
             BuddyDiagnostics.Log("VoiceEngine", "Listening stopped.");
 
             if (pcmBytesToFinalize != null)
@@ -200,6 +233,16 @@ namespace DynamicIsland.App.Services
             {
                 if (!_isListening || _isTranscribing) return;
 
+                _utteranceChunkCount++;
+                _utteranceRmsSum += rms;
+                if (rms > _utteranceMaxRms) _utteranceMaxRms = rms;
+                if (rms < _utteranceMinRms) _utteranceMinRms = rms;
+
+                if (_utteranceChunkCount == 1)
+                {
+                    BuddyDiagnostics.Log("VoiceEngine", $"[AudioChunk] First audio chunk received: {bytesRecorded} bytes, RMS={rms:F1}");
+                }
+
                 _audioAccumulator.Write(buffer, 0, bytesRecorded);
 
                 // Voice activity detection
@@ -208,6 +251,8 @@ namespace DynamicIsland.App.Services
                     if (!_hasDetectedSpeech)
                     {
                         PartialResult?.Invoke("Hearing speech...");
+                        SpeechDetected?.Invoke();
+                        BuddyDiagnostics.Log("VoiceEngine", $"[VoiceActivity] Speech detected at chunk #{_utteranceChunkCount} (RMS={rms:F1} >= threshold {VoiceActivityRmsThreshold:F1})");
                     }
                     _hasDetectedSpeech = true;
                     _lastSpeechTime = DateTime.UtcNow;
@@ -255,6 +300,10 @@ namespace DynamicIsland.App.Services
             try
             {
                 if (ct.IsCancellationRequested || sessionId != _activeSessionId) return;
+
+                int chunks = _utteranceChunkCount;
+                double avgRms = chunks > 0 ? (_utteranceRmsSum / chunks) : 0.0;
+                BuddyDiagnostics.Log("VoiceEngine", $"[UtteranceAudio] Transcribing session {sessionId}: {chunks} chunks, Avg RMS={avgRms:F1}, Max RMS={_utteranceMaxRms:F1}, SpeechDetected={_hasDetectedSpeech}");
 
                 var sw = Stopwatch.StartNew();
 
@@ -315,6 +364,14 @@ namespace DynamicIsland.App.Services
                 if (!ct.IsCancellationRequested && sessionId == _activeSessionId)
                 {
                     SpeechRecognized?.Invoke(voskText, voskConf);
+                }
+            }
+            catch (TimeoutException tex)
+            {
+                BuddyDiagnostics.Log("VoiceEngine", $"Whisper request timeout: {tex.Message}");
+                if (!ct.IsCancellationRequested && sessionId == _activeSessionId)
+                {
+                    WhisperTimeoutOccurred?.Invoke();
                 }
             }
             catch (OperationCanceledException)

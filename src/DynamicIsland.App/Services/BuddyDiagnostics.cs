@@ -63,18 +63,25 @@ namespace DynamicIsland.App.Services
 
                 lock (_csvLock)
                 {
-                    bool exists = File.Exists(csvPath);
-                    using var sw = new StreamWriter(csvPath, append: true, System.Text.Encoding.UTF8);
-                    if (!exists)
+                    try
                     {
-                        sw.WriteLine("timestamp,raw_text,confidence,normalized_text,action,app_heard,app_matched,match_score");
+                        bool exists = File.Exists(csvPath);
+                        using var sw = new StreamWriter(csvPath, append: true, System.Text.Encoding.UTF8);
+                        if (!exists)
+                        {
+                            sw.WriteLine("timestamp,raw_text,confidence,normalized_text,action,app_heard,app_matched,match_score");
+                        }
+                        sw.WriteLine($"{timestamp},\"{rawText.Replace("\"", "\"\"")}\",1.0,\"{normalizedText.Replace("\"", "\"\"")}\",\"{action.Replace("\"", "\"\"")}\",\"{appHeard.Replace("\"", "\"\"")}\",\"{appMatched.Replace("\"", "\"\"")}\",{scoreStr}");
                     }
-                    sw.WriteLine($"{timestamp},\"{rawText.Replace("\"", "\"\"")}\",1.0,\"{normalizedText.Replace("\"", "\"\"")}\",\"{action.Replace("\"", "\"\"")}\",\"{appHeard.Replace("\"", "\"\"")}\",\"{appMatched.Replace("\"", "\"\"")}\",{scoreStr}");
+                    catch
+                    {
+                        // Non-fatal: ignore write failures if file is open in another program
+                    }
                 }
             }
-            catch (Exception ex)
+            catch
             {
-                Debug.WriteLine($"[BuddyDiagnostics] Error writing debug_log.csv: {ex.Message}");
+                // Non-fatal: logging can never break a request
             }
         }
     }

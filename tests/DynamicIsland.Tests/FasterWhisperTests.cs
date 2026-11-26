@@ -116,5 +116,51 @@ namespace DynamicIsland.Tests
             engine.CancelActiveSession();
             Assert.False(engine.IsListening);
         }
+
+        [Fact]
+        public void BuddyDiagnostics_LogDebugCsv_WhenFileLocked_DoesNotThrow()
+        {
+            string csvPath = System.IO.Path.GetFullPath("debug_log.csv");
+            // Simulate another process locking debug_log.csv exclusively
+            try
+            {
+                using var fs = new System.IO.FileStream(csvPath, System.IO.FileMode.OpenOrCreate, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None);
+                // Logging must be non-fatal and ignore write failures
+                var ex = Record.Exception(() =>
+                {
+                    BuddyDiagnostics.LogDebugCsv("test", "test", "action", "app", "app", 1.0);
+                });
+                Assert.Null(ex);
+            }
+            catch (System.IO.IOException)
+            {
+                // If file was already locked externally, still ensure LogDebugCsv doesn't throw
+                BuddyDiagnostics.LogDebugCsv("test", "test", "action", "app", "app", 1.0);
+            }
+        }
+
+        [Fact]
+        public void VoiceEngine_FeedAudio_TracksChunksAndFiresSpeechDetected()
+        {
+            using var engine = new VoiceEngine();
+            bool speechDetectedFired = false;
+            engine.SpeechDetected += () => speechDetectedFired = true;
+
+            engine.StartListening();
+
+            // 1280 samples of high amplitude (RMS ~1000 >= 60)
+            byte[] highAmpBuffer = new byte[2560];
+            for (int i = 0; i < highAmpBuffer.Length - 1; i += 2)
+            {
+                short val = 1000;
+                highAmpBuffer[i] = (byte)(val & 0xFF);
+                highAmpBuffer[i + 1] = (byte)((val >> 8) & 0xFF);
+            }
+
+            engine.FeedAudio(highAmpBuffer, highAmpBuffer.Length);
+
+            Assert.True(speechDetectedFired);
+            engine.StopListening();
+        }
     }
 }
