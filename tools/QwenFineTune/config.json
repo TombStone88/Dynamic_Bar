@@ -1,0 +1,33 @@
+{
+  "base_model": "Qwen/Qwen3.5-4B",
+  "base_model_revision": "main",
+  "architecture": "Qwen3_5ForConditionalGeneration",
+  "model_type": "qwen3_5",
+  "max_seq_length": 1024,
+  "load_in_4bit": true,
+  "bnb_4bit_quant_type": "nf4",
+  "bnb_4bit_compute_dtype": "bfloat16",
+  "bnb_4bit_use_double_quant": true,
+  "lora_r": 8,
+  "lora_alpha": 16,
+  "lora_dropout": 0.05,
+  "target_modules": [
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj"
+  ],
+  "per_device_train_batch_size": 1,
+  "gradient_accumulation_steps": 8,
+  "gradient_checkpointing": true,
+  "learning_rate": 0.0001,
+  "num_train_epochs": 2,
+  "warmup_ratio": 0.05,
+  "optim": "paged_adamw_8bit",
+  "min_free_vram_mb": 4800,
+  "export_quantization": "q4_k_m",
+  "candidate_tag_prefix": "lara-qwen"
+}

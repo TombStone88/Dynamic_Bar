@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
+using DynamicIsland.App.Services;
 
 namespace DynamicIsland.App.Controls
 {
@@ -32,6 +33,7 @@ namespace DynamicIsland.App.Controls
         private static readonly SolidColorBrush RedBrush = CreateFrozenBrush(Color.FromRgb(0xEF, 0x44, 0x44));
 
         public event Action? WakeWordToggleRequested;
+        public event Action<string?, string?, bool>? OverflowTextChanged;
 
         private readonly DispatcherTimer _animTimer;
         private readonly Random _random = new();
@@ -209,6 +211,18 @@ namespace DynamicIsland.App.Controls
             }
 
             UpdateAnimState();
+
+            if (state is AssistantVisualState.Ready or AssistantVisualState.Listening)
+            {
+                OverflowTextChanged?.Invoke(null, null, false);
+            }
+            else
+            {
+                string? activeSpeech = SpeechText.Text;
+                string? activeResult = ResultText.Visibility == Visibility.Visible ? ResultText.Text : null;
+                bool showOverflow = VoiceEndpointingPolicy.ShouldShowOverflowBubble(activeSpeech, activeResult);
+                OverflowTextChanged?.Invoke(activeSpeech, activeResult, showOverflow);
+            }
         }
 
         public void SetListening(bool isListening)
@@ -270,6 +284,7 @@ namespace DynamicIsland.App.Controls
             ResultText.Foreground = AmberBrush;
             ResultText.Visibility = Visibility.Visible;
             UpdateAnimState();
+            OverflowTextChanged?.Invoke(null, null, false);
         }
 
         public void SetRecognizedText(string text)

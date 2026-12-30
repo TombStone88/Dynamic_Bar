@@ -21,6 +21,9 @@ namespace DynamicIsland.App.Services
         public string WhisperModel { get; set; } = "base.en";
         public string WhisperDevice { get; set; } = "auto";
         public string WhisperEndpoint { get; set; } = "http://localhost:11435";
+        public string OllamaEndpoint { get; set; } = "http://localhost:11434";
+        public string OllamaModel { get; set; } = "qwen3.5:4b";
+        public int MaxToolIterations { get; set; } = 30;
     }
 
     /// <summary>
@@ -40,18 +43,31 @@ namespace DynamicIsland.App.Services
         public event Action? SettingsChanged;
 
         private SettingsService()
+            : this(AppPaths.SettingsFilePath, AppPaths.LegacyRoamingSettingsPath)
         {
-            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-            string folder = Path.Combine(appData, "DynamicIsland");
+        }
+
+        public SettingsService(string settingsFilePath, string? legacySettingsPath = null)
+        {
+            _settingsFilePath = settingsFilePath;
+
             try
             {
-                Directory.CreateDirectory(folder);
+                string? folder = Path.GetDirectoryName(_settingsFilePath);
+                if (!string.IsNullOrEmpty(folder))
+                {
+                    Directory.CreateDirectory(folder);
+                }
             }
             catch (Exception ex)
             {
                 Debug.WriteLine($"[SettingsService] Failed to create folder: {ex.Message}");
             }
-            _settingsFilePath = Path.Combine(folder, "settings.json");
+
+            if (!string.IsNullOrEmpty(legacySettingsPath))
+            {
+                AppPaths.MigrateFileIfTargetMissing(legacySettingsPath, _settingsFilePath);
+            }
 
             Settings = LoadSettings();
         }

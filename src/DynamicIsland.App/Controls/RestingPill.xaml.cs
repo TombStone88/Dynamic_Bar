@@ -76,6 +76,18 @@ namespace DynamicIsland.App.Controls
 
         public void UpdateClock()
         {
+            var timer = Services.FocusTimerService.Instance.TickCheck();
+            if (timer.IsActive)
+            {
+                int totalSeconds = Math.Max(0, (int)Math.Ceiling(timer.Remaining.TotalSeconds));
+                int primary = totalSeconds >= 3600 ? totalSeconds / 3600 : totalSeconds / 60;
+                int secondary = totalSeconds >= 3600 ? (totalSeconds % 3600) / 60 : totalSeconds % 60;
+                HourText.Text = primary.ToString("D2");
+                MinuteText.Text = secondary.ToString("D2");
+                AmPmText.Text = totalSeconds >= 3600 ? "HR" : "TMR";
+                return;
+            }
+
             var now = DateTime.Now;
             HourText.Text = now.ToString("%h");
             MinuteText.Text = now.ToString("mm");

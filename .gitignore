@@ -10,3 +10,24 @@
 .env
 .env.*
 secrets.json
+# Python environments
+**/.venv/
+**/venv/
+**/__pycache__/
+*.pyc
+
+# Benchmark model downloads
+tools/BuddyBenchmark/models/
+
+# Build archives and installers
+*.rar
+*.7z
+*.zip
+
+# Logs
+*.log
+debug_log.csv
+**/TestResults/
+
+# Temporary files
+scratch/

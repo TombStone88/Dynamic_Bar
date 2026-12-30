@@ -32,9 +32,9 @@ namespace DynamicIsland.App.Services
         private bool _isCapturing;
         private bool _disposed;
 
-        // Circular pre-roll buffer (stores the last ~320ms = 4 chunks of audio)
+        // Circular pre-roll buffer (stores the last ~640ms = 8 chunks of 80ms audio)
         private readonly Queue<byte[]> _preRollBuffer = new();
-        private const int MaxPreRollChunks = 4;
+        private const int MaxPreRollChunks = 8;
 
         public event Action<byte[], int>? WakeWordDataAvailable;
         public event Action<byte[], int>? SpeechDataAvailable;

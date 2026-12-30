@@ -70,6 +70,16 @@ namespace DynamicIsland.App.Services
         /// </summary>
         public IntPtr Handle => _hwnd;
 
+        public void SetInputFocusable(bool focusable)
+        {
+            if (_hwnd == IntPtr.Zero) return;
+            User32.SetNoActivate(_hwnd, noActivate: !focusable);
+            if (focusable)
+            {
+                _window.Activate();
+            }
+        }
+
         private bool _isHotkeyRegistered;
 
         /// <summary>

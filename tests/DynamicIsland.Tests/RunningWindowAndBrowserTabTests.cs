@@ -654,7 +654,7 @@ namespace DynamicIsland.Tests
         [Fact]
         public void DebugCsvLogging_AppendsRecordWithExpectedColumns()
         {
-            string csvPath = Path.GetFullPath("debug_log.csv");
+            string csvPath = AppPaths.DebugCsvLogPath;
             long initialLength = File.Exists(csvPath) ? new FileInfo(csvPath).Length : 0;
 
             BuddyDiagnostics.LogDebugCsv("switch to antigravity", "switch to antigravity", "switch_window", "antigravity", "antigravity", 0.95);

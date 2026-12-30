@@ -18,18 +18,9 @@ namespace DynamicIsland.App.Services
 
         static BuddyDiagnostics()
         {
-            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-            _logDir = Path.Combine(appData, "DynamicIsland", "Logs");
-            _logFilePath = Path.Combine(_logDir, "buddy.log");
-
-            try
-            {
-                if (!Directory.Exists(_logDir))
-                {
-                    Directory.CreateDirectory(_logDir);
-                }
-            }
-            catch { }
+            AppPaths.EnsureInitializedAndMigrate();
+            _logDir = AppPaths.LogsDirectory;
+            _logFilePath = AppPaths.BuddyLogFilePath;
         }
 
         public static string LogFilePath => _logFilePath;
@@ -52,12 +43,41 @@ namespace DynamicIsland.App.Services
         }
 
         private static readonly object _csvLock = new();
+        private static readonly object _traceLock = new();
+
+        public static string BrainTraceLogPath => AppPaths.BrainTraceLogPath;
+
+        public static void LogBrainTrace(string component, string message, string? logPathOverride = null)
+        {
+            string timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff");
+            string line = $"[{timestamp}] [{component}] {message}";
+
+            Debug.WriteLine(line);
+
+            lock (_traceLock)
+            {
+                try
+                {
+                    string targetPath = string.IsNullOrWhiteSpace(logPathOverride) ? BrainTraceLogPath : logPathOverride;
+                    string? dir = Path.GetDirectoryName(targetPath);
+                    if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                    {
+                        Directory.CreateDirectory(dir);
+                    }
+                    File.AppendAllText(targetPath, line + Environment.NewLine);
+                }
+                catch
+                {
+                    // Non-fatal: logging can never break a request
+                }
+            }
+        }
 
         public static void LogDebugCsv(string rawText, string normalizedText, string action, string appHeard, string appMatched, double? matchScore)
         {
             try
             {
-                string csvPath = Path.GetFullPath("debug_log.csv");
+                string csvPath = AppPaths.DebugCsvLogPath;
                 string timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
                 string scoreStr = matchScore.HasValue ? matchScore.Value.ToString("F2", System.Globalization.CultureInfo.InvariantCulture) : "none";
 

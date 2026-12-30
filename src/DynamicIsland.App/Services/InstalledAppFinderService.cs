@@ -319,15 +319,19 @@ namespace DynamicIsland.App.Services
                     };
                 }
 
-                // Several close matches: top score >= 0.75 and close candidate within 0.10
-                if (secondBest.App != null && best.Score >= 0.75 && (best.Score - secondBest.Score) < 0.10)
+                // Ambiguous or medium-confidence fuzzy/phonetic match (>= 0.72): prompt user instead of failing
+                if (best.Score >= 0.72)
                 {
+                    var candidates = (secondBest.App != null && (best.Score - secondBest.Score) < 0.12)
+                        ? new[] { best.App, secondBest.App }
+                        : new[] { best.App };
+
                     return new AppLookupResult
                     {
                         ResultType = AppMatchResultType.AmbiguousMatch,
                         MatchedApp = null,
                         MatchScore = Math.Round(best.Score, 3),
-                        CandidateMatches = new[] { best.App, secondBest.App },
+                        CandidateMatches = candidates,
                         NameHeard = rawAppName
                     };
                 }
@@ -373,17 +377,83 @@ namespace DynamicIsland.App.Services
                 });
                 return true;
             }
-            catch (Exception ex)
+            catch
             {
-                BuddyDiagnostics.Log("InstalledAppFinder", $"Failed to launch '{app.DisplayName}' via '{app.LaunchTarget}': {ex.Message}");
                 return false;
             }
+        }
+
+        /// <summary>
+        /// Builds a compact, comma-separated hotwords hint from cached installed applications
+        /// so Faster-Whisper biases toward apps actually installed on this PC without hardcoding.
+        /// </summary>
+        public string BuildWhisperHotwordsHint(int maxApps = 35, int maxChars = 360)
+        {
+            List<InstalledAppEntry> snapshot;
+            lock (_lock)
+            {
+                if (_cachedApps.Count == 0) return string.Empty;
+                snapshot = _cachedApps.ToList();
+            }
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var sb = new System.Text.StringBuilder();
+            int count = 0;
+
+            foreach (var app in snapshot)
+            {
+                string name = app.DisplayName?.Trim() ?? string.Empty;
+                if (name.Length < 3 || name.Length > 26 || !seen.Add(name))
+                    continue;
+
+                string sep = sb.Length > 0 ? ", " : string.Empty;
+                if (sb.Length + sep.Length + name.Length > maxChars)
+                    break;
+
+                sb.Append(sep).Append(name);
+                count++;
+                if (count >= maxApps)
+                    break;
+            }
+
+            return sb.ToString();
         }
 
         public static double CalculateSimilarity(string s1, string s2)
         {
             if (string.Equals(s1, s2, StringComparison.OrdinalIgnoreCase)) return 1.0;
             if (string.IsNullOrWhiteSpace(s1) || string.IsNullOrWhiteSpace(s2)) return 0.0;
+
+            double best = CalculateCoreSimilarity(s1, s2);
+            string stripped1 = StripGenericAppSuffix(s1);
+            string stripped2 = StripGenericAppSuffix(s2);
+            if ((!string.Equals(stripped1, s1, StringComparison.OrdinalIgnoreCase) ||
+                 !string.Equals(stripped2, s2, StringComparison.OrdinalIgnoreCase)) &&
+                !string.IsNullOrWhiteSpace(stripped1) &&
+                !string.IsNullOrWhiteSpace(stripped2))
+            {
+                best = Math.Max(best, CalculateCoreSimilarity(stripped1, stripped2));
+            }
+            return best;
+        }
+
+        private static string StripGenericAppSuffix(string s)
+        {
+            string trimmed = s.Trim();
+            string[] suffixes = { " browser", " application", " program", " app" };
+            foreach (string suffix in suffixes)
+            {
+                if (trimmed.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return trimmed.Substring(0, trimmed.Length - suffix.Length).TrimEnd();
+                }
+            }
+            return trimmed;
+        }
+
+        private static double CalculateCoreSimilarity(string s1, string s2)
+        {
+            if (string.Equals(s1, s2, StringComparison.OrdinalIgnoreCase)) return 1.0;
 
             int maxLen = Math.Max(s1.Length, s2.Length);
             int dist = LevenshteinDistance(s1, s2);
@@ -403,7 +473,57 @@ namespace DynamicIsland.App.Services
                 baseSim = Math.Max(baseSim, 0.92);
             }
 
+            // Generic phonetic consonant-skeleton similarity (e.g. "brio" <-> "brave", "fire cry 6" <-> "far cry 6")
+            double phoneticSim = ComputePhoneticSkeletonSimilarity(s1, s2);
+            if (phoneticSim > 0.0)
+            {
+                baseSim = Math.Max(baseSim, phoneticSim * 0.88);
+            }
+
             return baseSim;
+        }
+
+        private static double ComputePhoneticSkeletonSimilarity(string s1, string s2)
+        {
+            string k1 = ToPhoneticSkeleton(s1);
+            string k2 = ToPhoneticSkeleton(s2);
+            if (string.IsNullOrEmpty(k1) || string.IsNullOrEmpty(k2)) return 0.0;
+            if (k1 == k2) return 1.0;
+
+            int maxLen = Math.Max(k1.Length, k2.Length);
+            if (maxLen == 0) return 0.0;
+            int dist = LevenshteinDistance(k1, k2);
+            double lev = 1.0 - ((double)dist / maxLen);
+            double jw = JaroWinklerSimilarity(k1, k2);
+            return Math.Max(lev, jw);
+        }
+
+        private static string ToPhoneticSkeleton(string input)
+        {
+            if (string.IsNullOrWhiteSpace(input)) return string.Empty;
+            string s = input.ToLowerInvariant()
+                .Replace("ph", "f")
+                .Replace("ck", "k")
+                .Replace("qu", "k")
+                .Replace("q", "k")
+                .Replace("v", "b")
+                .Replace("w", "b")
+                .Replace("z", "s")
+                .Replace("x", "ks");
+
+            var sb = new System.Text.StringBuilder(s.Length);
+            char prev = '\0';
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (!char.IsLetterOrDigit(c)) continue;
+                bool isVowel = c is 'a' or 'e' or 'i' or 'o' or 'u' or 'y';
+                if (i > 0 && isVowel) continue;
+                if (c == prev) continue;
+                sb.Append(c);
+                prev = c;
+            }
+            return sb.ToString();
         }
 
         public static int LevenshteinDistance(string s1, string s2)

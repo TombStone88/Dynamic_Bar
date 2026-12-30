@@ -472,6 +472,12 @@ namespace DynamicIsland.App.Services
                 using var content = new ByteArrayContent(pcmAudioBytes);
                 content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
 
+                string hotwords = InstalledAppFinderService.Instance.BuildWhisperHotwordsHint();
+                if (!string.IsNullOrWhiteSpace(hotwords))
+                {
+                    content.Headers.TryAddWithoutValidation("X-Hotwords", hotwords);
+                }
+
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 cts.CancelAfter(TimeSpan.FromSeconds(15));
 

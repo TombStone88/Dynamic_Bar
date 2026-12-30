@@ -7,6 +7,7 @@ import traceback
 import threading
 import wave
 import csv
+import inspect
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import numpy as np
 
@@ -178,10 +179,11 @@ class WhisperRequestHandler(BaseHTTPRequestHandler):
 
                 audio_np = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
 
-                # Thread-safe model transcription with Configuration C (No prompt, no prev text)
+                hotwords_header = (self.headers.get("X-Hotwords") or "").strip()[:400]
+
+                # Thread-safe model transcription with Configuration C (No prompt, no prev text, optional dynamic hotwords)
                 with WhisperRequestHandler._model_lock:
-                    segments, info = WhisperRequestHandler.model.transcribe(
-                        audio_np,
+                    transcribe_kwargs = dict(
                         beam_size=1,
                         language="en",
                         initial_prompt=None,
@@ -189,8 +191,17 @@ class WhisperRequestHandler(BaseHTTPRequestHandler):
                         temperature=0.0,
                         vad_filter=True,
                         vad_parameters=dict(min_silence_duration_ms=250, speech_pad_ms=400),
-                        word_timestamps=True
+                        word_timestamps=False
                     )
+                    transcribe_params = inspect.signature(WhisperRequestHandler.model.transcribe).parameters
+                    if hotwords_header and "hotwords" in transcribe_params:
+                        transcribe_kwargs["hotwords"] = hotwords_header
+                    if "repetition_penalty" in transcribe_params:
+                        transcribe_kwargs["repetition_penalty"] = 1.15
+                    if "no_repeat_ngram_size" in transcribe_params:
+                        transcribe_kwargs["no_repeat_ngram_size"] = 3
+
+                    segments, info = WhisperRequestHandler.model.transcribe(audio_np, **transcribe_kwargs)
                     seg_list = list(segments)
 
                 duration_ms = int((time.time() - t0) * 1000)

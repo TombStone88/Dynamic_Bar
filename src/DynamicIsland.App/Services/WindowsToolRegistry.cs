@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using DynamicIsland.App.Intelligence;
 using DynamicIsland.App.Native;
 using Microsoft.Win32;
 
@@ -20,7 +21,8 @@ namespace DynamicIsland.App.Services
         string? DiscoveredPath = null,
         bool RequiresConfirmation = false,
         string PendingAction = "",
-        string PendingTarget = ""
+        string PendingTarget = "",
+        string? ImageBase64 = null
     );
 
     /// <summary>
@@ -47,6 +49,8 @@ namespace DynamicIsland.App.Services
 
         public static event Action<bool?>? MicrophoneMuteToggled;
         public static event Action<bool?>? WakeWordToggled;
+        public static event Action<System.Windows.Rect, string>? OverlayHighlightRequested;
+        public static event Action? ClearOverlayRequested;
 
         // ── Test Mocking / Execution Hooks ─────────────────────────────────
 
@@ -81,6 +85,403 @@ namespace DynamicIsland.App.Services
         /// </summary>
         public static Func<string, string, ToolExecutionResult?>? WindowControlHandler { get; set; }
 
+        /// <summary>
+        /// When set (e.g. during automated unit/integration tests), intercepts foreground UI tree inspection.
+        /// </summary>
+        public static Func<ToolExecutionResult?>? UiInspectionHandler { get; set; }
+
+        /// <summary>
+        /// When set (e.g. during automated unit/integration tests), intercepts screen overlay highlight requests.
+        /// </summary>
+        public static Func<double, double, double, double, string, ToolExecutionResult?>? OverlayHighlightHandler { get; set; }
+
+        /// <summary>
+        /// When set (e.g. during automated unit/integration tests), intercepts UI element invocation/clicking.
+        /// </summary>
+        public static Func<string?, string?, string?, ToolExecutionResult?>? UiInvokeHandler { get; set; }
+
+        /// <summary>
+        /// When set (e.g. during automated unit/integration tests), intercepts UI element text entry.
+        /// </summary>
+        public static Func<string?, string?, string, ToolExecutionResult?>? UiSetTextHandler { get; set; }
+
+        /// <summary>
+        /// When set (e.g. during automated unit/integration tests), intercepts coordinate mouse clicks.
+        /// </summary>
+        public static Func<double, double, string, string?, ToolExecutionResult?>? MouseClickHandler { get; set; }
+
+        /// <summary>
+        /// When set (e.g. during automated unit/integration tests), intercepts coordinate mouse drags.
+        /// </summary>
+        public static Func<double, double, double, double, string, string?, ToolExecutionResult?>? MouseDragHandler { get; set; }
+
+        /// <summary>
+        /// When set (e.g. during automated unit/integration tests), intercepts mouse wheel scrolling.
+        /// </summary>
+        public static Func<string, int, ToolExecutionResult?>? ScrollHandler { get; set; }
+
+        /// <summary>
+        /// When set (e.g. during automated unit/integration tests), intercepts SendInput text typing.
+        /// </summary>
+        public static Func<string, bool, ToolExecutionResult?>? TypeTextHandler { get; set; }
+
+        /// <summary>
+        /// When set (e.g. during automated unit/integration tests), intercepts allowlisted keyboard shortcuts.
+        /// </summary>
+        public static Func<string, ToolExecutionResult?>? ShortcutHandler { get; set; }
+
+        /// <summary>
+        /// When set (e.g. during automated unit/integration tests), intercepts wait_seconds calls.
+        /// </summary>
+        public static Func<double, ToolExecutionResult?>? WaitSecondsHandler { get; set; }
+
+        /// <summary>
+        /// When set (e.g. during automated unit/integration tests), intercepts on-demand screen captures.
+        /// </summary>
+        public static Func<ToolExecutionResult?>? ScreenCaptureHandler { get; set; }
+
+        /// <summary>
+        /// Optional test hook for unit testing get_active_context without live UI Automation/clipboard.
+        /// </summary>
+        public static Func<ToolExecutionResult?>? ActiveContextHandler { get; set; }
+
+        // ── Safe Intelligence Tool Allowlist & Definitions ──────────────────
+
+        public static readonly IReadOnlySet<string> AllowedIntelligenceTools = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "get_system_info",
+            "list_open_windows",
+            "open_application",
+            "open_url",
+            "search_web",
+            "inspect_ui_tree",
+            "get_active_context",
+            "highlight_screen_element",
+            "invoke_ui_element",
+            "set_ui_element_text",
+            "click_screen_coordinates",
+            "drag_screen_coordinates",
+            "scroll_screen",
+            "type_text",
+            "press_shortcut",
+            "wait_seconds",
+            "capture_screen",
+            "manage_timer"
+        };
+
+        public static IReadOnlyList<AssistantToolDefinition> GetSafeIntelligenceToolDefinitions()
+        {
+            return new List<AssistantToolDefinition>
+            {
+                new()
+                {
+                    Name = "get_system_info",
+                    Description = "Gets Windows system status such as battery level, storage space, running apps, or overall system summary.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["query_type"] = new
+                            {
+                                type = "string",
+                                @enum = new[] { "system_summary", "battery", "storage", "running_apps" },
+                                description = "Type of system information to retrieve (default: 'system_summary')."
+                            }
+                        },
+                        required = new[] { "query_type" }
+                    }
+                },
+                new()
+                {
+                    Name = "list_open_windows",
+                    Description = "Lists currently open visible application window titles and process names only (cannot see screen pixels or page content). Do NOT use this when the user asks what is on their screen—use capture_screen instead.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>(),
+                        required = Array.Empty<string>()
+                    }
+                },
+                new()
+                {
+                    Name = "open_application",
+                    Description = "Opens or activates an installed desktop application (e.g. Chrome, Notepad, Visual Studio Code, Calculator, Explorer, Terminal, Spotify).",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["app_name"] = new
+                            {
+                                type = "string",
+                                description = "Name of the application to open or focus, e.g. 'chrome', 'notepad', 'vscode', 'calc'."
+                            }
+                        },
+                        required = new[] { "app_name" }
+                    }
+                },
+                new()
+                {
+                    Name = "search_web",
+                    Description = "Searches Google or YouTube. Automatically opens in the currently active browser.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["query"] = new
+                            {
+                                type = "string",
+                                description = "The search query string."
+                            },
+                            ["engine"] = new
+                            {
+                                type = "string",
+                                @enum = new[] { "google", "youtube" },
+                                description = "Use 'google' by default unless the user explicitly asks for YouTube/videos. Automatically opens in the currently active browser."
+                            },
+                            ["new_tab"] = new
+                            {
+                                type = "boolean",
+                                description = "Set true only if user explicitly asks for a new tab; default false navigates the current browser tab if a browser is in foreground."
+                            }
+                        },
+                        required = new[] { "query" }
+                    }
+                },
+                new()
+                {
+                    Name = "open_url",
+                    Description = "Opens or navigates to a specific URL. Navigates the current tab if a browser is in the foreground unless new_tab=true.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["url"] = new
+                            {
+                                type = "string",
+                                description = "The URL or domain to open (e.g. 'https://www.youtube.com', 'github.com')."
+                            },
+                            ["new_tab"] = new
+                            {
+                                type = "boolean",
+                                description = "Set true only if user explicitly asks for a new tab; default false navigates the current browser tab if a browser is in foreground."
+                            }
+                        },
+                        required = new[] { "url" }
+                    }
+                },
+                new()
+                {
+                    Name = "inspect_ui_tree",
+                    Description = "Inspects interactive UI elements (buttons, menus, tabs, inputs, list items) in the current foreground window or webpage and returns their centerX/centerY coordinates.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["query"] = new
+                            {
+                                type = "string",
+                                description = "Optional case-insensitive keyword filter to match element names (e.g. 'new chat', 'search', 'submit')."
+                            }
+                        },
+                        required = Array.Empty<string>()
+                    }
+                },
+                new()
+                {
+                    Name = "highlight_screen_element",
+                    Description = "Draws a click-through highlight box and label badge over a screen region to visually guide the user.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["x"] = new { type = "number", description = "Left X coordinate in screen pixels." },
+                            ["y"] = new { type = "number", description = "Top Y coordinate in screen pixels." },
+                            ["width"] = new { type = "number", description = "Width of the element in pixels (> 0)." },
+                            ["height"] = new { type = "number", description = "Height of the element in pixels (> 0)." },
+                            ["label"] = new { type = "string", description = "Short guidance label to display next to the highlight." }
+                        },
+                        required = new[] { "x", "y", "width", "height", "label" }
+                    }
+                },
+                new()
+                {
+                    Name = "invoke_ui_element",
+                    Description = "Clicks, selects, or toggles an interactive UI element in the current foreground window by automationId or name.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["automationId"] = new { type = "string", description = "Optional exact UI AutomationId of the control." },
+                            ["name"] = new { type = "string", description = "Accessible name/label of the control to click or toggle." },
+                            ["controlType"] = new { type = "string", description = "Optional UI Automation control type (e.g. 'Button', 'MenuItem', 'TabItem')." }
+                        },
+                        required = new[] { "name" }
+                    }
+                },
+                new()
+                {
+                    Name = "set_ui_element_text",
+                    Description = "Types or sets text into an editable field (Edit, Document, ComboBox) in the current foreground window.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["automationId"] = new { type = "string", description = "Optional exact UI AutomationId of the editable field." },
+                            ["name"] = new { type = "string", description = "Accessible name/label of the editable field." },
+                            ["text"] = new { type = "string", description = "The text to enter into the field." }
+                        },
+                        required = new[] { "name", "text" }
+                    }
+                },
+                new()
+                {
+                    Name = "click_screen_coordinates",
+                    Description = "Smoothly glides the mouse cursor to (x, y) screen coordinates, highlights the spot, and clicks.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["x"] = new { type = "number", description = "X coordinate in screen pixels." },
+                            ["y"] = new { type = "number", description = "Y coordinate in screen pixels." },
+                            ["button"] = new { type = "string", @enum = new[] { "left", "right" }, description = "Mouse button: 'left' or 'right' (default: 'left')." },
+                            ["label"] = new { type = "string", description = "Optional short label to show on the highlight." }
+                        },
+                        required = new[] { "x", "y" }
+                    }
+                },
+                new()
+                {
+                    Name = "drag_screen_coordinates",
+                    Description = "Presses and holds the mouse button at (startX, startY), smoothly drags to (endX, endY), and releases. Use this to draw lines/shapes in Paint, drag sliders, or select regions.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["startX"] = new { type = "number", description = "Starting X coordinate in screen pixels." },
+                            ["startY"] = new { type = "number", description = "Starting Y coordinate in screen pixels." },
+                            ["endX"] = new { type = "number", description = "Ending X coordinate in screen pixels." },
+                            ["endY"] = new { type = "number", description = "Ending Y coordinate in screen pixels." },
+                            ["button"] = new { type = "string", @enum = new[] { "left", "right" }, description = "Mouse button: 'left' or 'right' (default: 'left')." },
+                            ["label"] = new { type = "string", description = "Optional short label to show on the highlight." }
+                        },
+                        required = new[] { "startX", "startY", "endX", "endY" }
+                    }
+                },
+                new()
+                {
+                    Name = "scroll_screen",
+                    Description = "Scrolls the currently focused window vertically ('down' or 'up').",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["direction"] = new { type = "string", @enum = new[] { "down", "up" }, description = "Scroll direction: 'down' or 'up'." },
+                            ["amount"] = new { type = "integer", description = "Number of scroll notches (1-10, default: 3)." }
+                        },
+                        required = new[] { "direction" }
+                    }
+                },
+                new()
+                {
+                    Name = "type_text",
+                    Description = "Types text into the currently focused window or input field, optionally pressing Enter afterwards.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["text"] = new { type = "string", description = "The text to type." },
+                            ["pressEnter"] = new { type = "boolean", description = "Whether to press Enter after typing (default: false)." }
+                        },
+                        required = new[] { "text" }
+                    }
+                },
+                new()
+                {
+                    Name = "press_shortcut",
+                    Description = "Presses an allowlisted navigation or editing key/shortcut (enter, tab, escape, backspace, ctrl+l, ctrl+t, ctrl+w, ctrl+f, ctrl+s, ctrl+a, ctrl+c, ctrl+v).",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["shortcut"] = new { type = "string", description = "Allowlisted shortcut name, e.g. 'ctrl+l', 'enter', 'tab'." }
+                        },
+                        required = new[] { "shortcut" }
+                    }
+                },
+                new()
+                {
+                    Name = "wait_seconds",
+                    Description = "Waits briefly (clamped to 0.5–5.0 seconds) for an app window or web page to finish loading before inspecting or clicking.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["seconds"] = new { type = "number", description = "Duration in seconds to wait (0.5 to 5.0)." }
+                        },
+                        required = new[] { "seconds" }
+                    }
+                },
+                new()
+                {
+                    Name = "get_active_context",
+                    Description = "Use ONLY when the user refers to selected text, a selected file/folder, or clipboard content ('open this', 'summarize this'). Do NOT call before search_web.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>(),
+                        required = Array.Empty<string>()
+                    }
+                },
+                new()
+                {
+                    Name = "capture_screen",
+                    Description = "Captures a live full-screen screenshot. For read-only questions ('what is on my screen?'), answer directly from the image without clicking or typing.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>(),
+                        required = Array.Empty<string>()
+                    }
+                },
+                new()
+                {
+                    Name = "manage_timer",
+                    Description = "Starts, checks, or cancels a countdown/focus timer shown directly inside the Dynamic Island pill.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["action"] = new
+                            {
+                                type = "string",
+                                @enum = new[] { "start", "status", "cancel" },
+                                description = "Timer action to perform."
+                            },
+                            ["minutes"] = new { type = "number", description = "Duration in minutes (for start)." },
+                            ["seconds"] = new { type = "number", description = "Additional duration in seconds (for start)." },
+                            ["label"] = new { type = "string", description = "Optional timer label (e.g. 'Focus', 'Break')." }
+                        },
+                        required = new[] { "action" }
+                    }
+                }
+            };
+        }
+
         // ── Tool Dispatcher ────────────────────────────────────────────────
 
         public static async Task<ToolExecutionResult> ExecuteToolAsync(
@@ -88,28 +489,47 @@ namespace DynamicIsland.App.Services
             JsonElement arguments,
             CancellationToken ct = default)
         {
+            string rawArgs = arguments.ValueKind == JsonValueKind.Undefined ? "{}" : arguments.GetRawText();
             try
             {
-                return toolName switch
+                var result = toolName switch
                 {
                     "open_application" => ExecuteOpenApplication(arguments),
                     "open_installed_app" => ExecuteOpenInstalledApp(arguments),
-                    "search_web" => ExecuteSearchWeb(arguments),
-                    "open_url" => ExecuteOpenUrl(arguments),
+                    "search_web" => await ExecuteSearchWebAsync(arguments, ct),
+                    "open_url" => await ExecuteOpenUrlAsync(arguments, ct),
                     "open_folder" => ExecuteOpenFolder(arguments),
                     "find_files" => await Task.Run(() => ExecuteFindFiles(arguments), ct),
                     "open_project_in_vscode" => await Task.Run(() => ExecuteOpenProjectInVsCode(arguments), ct),
                     "open_file" => ExecuteOpenFile(arguments),
                     "window_control" => ExecuteWindowControl(arguments),
+                    "list_open_windows" => ExecuteListOpenWindows(),
+                    "inspect_ui_tree" => await Task.Run(() => ExecuteInspectUiTree(arguments), ct),
+                    "get_active_context" => await Task.Run(ExecuteGetActiveContext, ct),
+                    "highlight_screen_element" => ExecuteHighlightScreenElement(arguments),
+                    "invoke_ui_element" => await ExecuteInvokeUiElementAsync(arguments, bypassConfirmation: false, ct).ConfigureAwait(false),
+                    "set_ui_element_text" => await Task.Run(() => ExecuteSetUiElementText(arguments), ct),
+                    "click_screen_coordinates" => await ExecuteClickScreenCoordinatesAsync(arguments, ct),
+                    "drag_screen_coordinates" => await ExecuteDragScreenCoordinatesAsync(arguments, ct),
+                    "scroll_screen" => await ExecuteScrollScreenAsync(arguments, ct),
+                    "type_text" => await ExecuteTypeTextAsync(arguments, ct),
+                    "press_shortcut" => await ExecutePressShortcutAsync(arguments, ct),
+                    "wait_seconds" => await ExecuteWaitSecondsAsync(arguments, ct),
+                    "capture_screen" => await Task.Run(ExecuteCaptureScreen, ct),
+                    "manage_timer" => ExecuteManageTimer(arguments),
                     "get_system_info" => ExecuteGetSystemInfo(arguments),
                     "control_media" => ExecuteControlMedia(arguments),
                     "set_assistant_settings" => ExecuteSetAssistantSettings(arguments),
                     _ => new ToolExecutionResult(false, $"Unknown tool '{toolName}'")
                 };
+
+                BuddyDiagnostics.LogBrainTrace("WindowsToolRegistry", $"Tool='{toolName}' Args={rawArgs} => Success={result.Success}, Msg='{result.ResultMessage}'");
+                return result;
             }
             catch (Exception ex)
             {
                 Debug.WriteLine($"[WindowsToolRegistry] Execution error in '{toolName}': {ex.Message}");
+                BuddyDiagnostics.LogBrainTrace("WindowsToolRegistry", $"Tool='{toolName}' Args={rawArgs} => Exception='{ex.Message}'");
                 return new ToolExecutionResult(false, $"Error executing {toolName}: {ex.Message}");
             }
         }
@@ -260,6 +680,54 @@ namespace DynamicIsland.App.Services
                 }
             }
 
+            // 3. Execute launch/focus and wait briefly for foreground window to settle for chained UI tools
+            var launchResult = ExecuteOpenApplicationCore(appName, canonicalKey);
+            if (launchResult.Success)
+            {
+                WaitForForegroundSettle(canonicalKey);
+            }
+            return launchResult;
+        }
+
+        private static void WaitForForegroundSettle(string canonicalKey)
+        {
+            try
+            {
+                bool isWebTarget = canonicalKey is "youtube" or "url";
+                var candidates = isWebTarget
+                    ? new HashSet<string>(new[] { "chrome", "msedge", "firefox", "brave" }, StringComparer.OrdinalIgnoreCase)
+                    : GetCandidateProcessNames(canonicalKey);
+
+                var sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 250)
+                {
+                    IntPtr fg = User32.GetForegroundWindow();
+                    if (fg != IntPtr.Zero)
+                    {
+                        User32.GetWindowThreadProcessId(fg, out uint pid);
+                        if (pid != 0 && pid != (uint)Environment.ProcessId)
+                        {
+                            try
+                            {
+                                using var proc = Process.GetProcessById((int)pid);
+                                string procName = proc.ProcessName;
+                                if (candidates.Contains(procName) ||
+                                    procName.Contains(canonicalKey, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    return;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                    Thread.Sleep(50);
+                }
+            }
+            catch { }
+        }
+
+        private static ToolExecutionResult ExecuteOpenApplicationCore(string appName, string canonicalKey)
+        {
             // 3. Check whether application is already running before launching another instance
             // Note: Explorer is the desktop shell and always runs, so skip already-running check for it
             if (canonicalKey is not "explorer")
@@ -319,6 +787,8 @@ namespace DynamicIsland.App.Services
                     return LaunchExeWithFallback("chrome.exe", "Google Chrome", "https://google.com");
 
                 case "youtube":
+                    if (TryFocusExistingYouTubeWindow(out var ytResult))
+                        return ytResult;
                     Process.Start(new ProcessStartInfo("https://www.youtube.com") { UseShellExecute = true });
                     return new ToolExecutionResult(true, "Opened YouTube.");
 
@@ -412,6 +882,13 @@ namespace DynamicIsland.App.Services
                     }
                     catch
                     {
+                        if ((found.ResultType == AppMatchResultType.NoMatch || found.ResultType == AppMatchResultType.AmbiguousMatch) &&
+                            found.CandidateMatches.Count > 0)
+                        {
+                            string candNames = string.Join(", ", found.CandidateMatches.Take(3).Select(c => c.DisplayName));
+                            return new ToolExecutionResult(false, $"Could not locate '{appName}'. Closest installed app: {candNames}. Ask the user if they meant that.");
+                        }
+
                         return new ToolExecutionResult(false, $"Could not locate application '{appName}' on this system.");
                     }
             }
@@ -512,10 +989,144 @@ namespace DynamicIsland.App.Services
 
         // ── 2. Web & Browser ───────────────────────────────────────────────
 
-        private static ToolExecutionResult ExecuteSearchWeb(JsonElement args)
+        private static readonly IReadOnlyDictionary<string, string> KnownBrowserDisplayNames =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["brave"] = "Brave",
+                ["chrome"] = "Chrome",
+                ["msedge"] = "Edge",
+                ["firefox"] = "Firefox",
+                ["opera"] = "Opera",
+                ["vivaldi"] = "Vivaldi",
+                ["arc"] = "Arc"
+            };
+
+        private static bool TryGetBrowserExecutableForPid(uint pid, out string exePath, out string browserDisplayName)
+        {
+            exePath = string.Empty;
+            browserDisplayName = string.Empty;
+            if (pid == 0 || pid == (uint)Environment.ProcessId)
+                return false;
+
+            try
+            {
+                using var proc = Process.GetProcessById((int)pid);
+                if (!KnownBrowserDisplayNames.TryGetValue(proc.ProcessName, out var friendlyName))
+                    return false;
+
+                string? path = proc.MainModule?.FileName;
+                if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                {
+                    exePath = path;
+                    browserDisplayName = friendlyName;
+                    return true;
+                }
+            }
+            catch
+            {
+                // Ignore access denied or exited process
+            }
+
+            return false;
+        }
+
+        private static bool ResolveActiveBrowserExecutable(out string exePath, out string browserDisplayName)
+        {
+            exePath = string.Empty;
+            browserDisplayName = string.Empty;
+
+            try
+            {
+                IntPtr fg = User32.GetForegroundWindow();
+                if (fg != IntPtr.Zero)
+                {
+                    User32.GetWindowThreadProcessId(fg, out uint fgPid);
+                    if (TryGetBrowserExecutableForPid(fgPid, out exePath, out browserDisplayName))
+                        return true;
+                }
+            }
+            catch
+            {
+                // Best-effort foreground check
+            }
+
+            try
+            {
+                foreach (var win in RunningWindowFinderService.Instance.GetRunningWindows())
+                {
+                    if (!KnownBrowserDisplayNames.ContainsKey(win.ProcessName))
+                        continue;
+
+                    if (TryGetBrowserExecutableForPid(win.ProcessId, out exePath, out browserDisplayName))
+                        return true;
+                }
+            }
+            catch
+            {
+                // Best-effort running window check
+            }
+
+            return false;
+        }
+
+        private static bool ResolveForegroundBrowserName(out string browserDisplayName)
+        {
+            browserDisplayName = string.Empty;
+            try
+            {
+                IntPtr fg = User32.GetForegroundWindow();
+                if (fg != IntPtr.Zero)
+                {
+                    User32.GetWindowThreadProcessId(fg, out uint fgPid);
+                    if (TryGetBrowserExecutableForPid(fgPid, out _, out browserDisplayName))
+                        return true;
+                }
+            }
+            catch
+            {
+                // Best-effort foreground check
+            }
+            return false;
+        }
+
+        private static bool GetOptionalBoolProperty(JsonElement args, string name, bool defaultValue = false)
+        {
+            if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty(name, out var prop))
+            {
+                if (prop.ValueKind == JsonValueKind.True) return true;
+                if (prop.ValueKind == JsonValueKind.False) return false;
+            }
+            return defaultValue;
+        }
+
+        private static async Task<(string BrowserName, bool NavigatedInCurrentTab)> LaunchUrlInActiveOrDefaultBrowserAsync(
+            string targetUrl,
+            bool newTab,
+            CancellationToken ct = default)
+        {
+            if (!newTab && ResolveForegroundBrowserName(out string fgBrowser))
+            {
+                await MouseAutomationService.PressShortcutAsync("ctrl+l", ct).ConfigureAwait(false);
+                await Task.Delay(60, ct).ConfigureAwait(false);
+                await MouseAutomationService.TypeTextAsync(targetUrl, pressEnter: true, ct).ConfigureAwait(false);
+                return (fgBrowser, true);
+            }
+
+            if (ResolveActiveBrowserExecutable(out string exePath, out string browserName))
+            {
+                Process.Start(new ProcessStartInfo(exePath, targetUrl) { UseShellExecute = false });
+                return (browserName, false);
+            }
+
+            Process.Start(new ProcessStartInfo(targetUrl) { UseShellExecute = true });
+            return ("default browser", false);
+        }
+
+        private static async Task<ToolExecutionResult> ExecuteSearchWebAsync(JsonElement args, CancellationToken ct = default)
         {
             string query = GetStringProperty(args, "query");
             string engine = GetStringProperty(args, "engine").ToLowerInvariant();
+            bool newTab = GetOptionalBoolProperty(args, "new_tab", false);
 
             if (string.IsNullOrWhiteSpace(query))
             {
@@ -526,8 +1137,10 @@ namespace DynamicIsland.App.Services
                         var mock = UrlLaunchHandler("https://www.youtube.com");
                         if (mock != null) return mock;
                     }
-                    Process.Start(new ProcessStartInfo("https://www.youtube.com") { UseShellExecute = true });
-                    return new ToolExecutionResult(true, "Opened YouTube. What would you like to search for?");
+                    var (ytBrowser, ytInPlace) = await LaunchUrlInActiveOrDefaultBrowserAsync("https://www.youtube.com", newTab, ct).ConfigureAwait(false);
+                    return new ToolExecutionResult(true, ytInPlace
+                        ? $"Navigated current {ytBrowser} tab to https://www.youtube.com."
+                        : $"Opened YouTube in {ytBrowser}. What would you like to search for?");
                 }
                 return new ToolExecutionResult(false, "Search query is empty.");
             }
@@ -553,11 +1166,13 @@ namespace DynamicIsland.App.Services
                 if (mock != null) return mock;
             }
 
-            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-            return new ToolExecutionResult(true, $"Searched {engineName} for \"{query}\".");
+            var (browserName, navigatedInPlace) = await LaunchUrlInActiveOrDefaultBrowserAsync(url, newTab, ct).ConfigureAwait(false);
+            return new ToolExecutionResult(true, navigatedInPlace
+                ? $"Navigated current {browserName} tab to {url}."
+                : $"Searched {engineName} for \"{query}\" in {browserName}.");
         }
 
-        private static ToolExecutionResult ExecuteOpenUrl(JsonElement args)
+        private static async Task<ToolExecutionResult> ExecuteOpenUrlAsync(JsonElement args, CancellationToken ct = default)
         {
             string url = GetStringProperty(args, "url");
             if (string.IsNullOrWhiteSpace(url))
@@ -575,8 +1190,50 @@ namespace DynamicIsland.App.Services
                 if (mock != null) return mock;
             }
 
-            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-            return new ToolExecutionResult(true, $"Opened {url} in browser.");
+            if (url.Contains("youtube.com", StringComparison.OrdinalIgnoreCase) &&
+                TryFocusExistingYouTubeWindow(out var existingYt))
+            {
+                return existingYt;
+            }
+
+            bool newTab = GetOptionalBoolProperty(args, "new_tab", false);
+            var (browserName, navigatedInPlace) = await LaunchUrlInActiveOrDefaultBrowserAsync(url, newTab, ct).ConfigureAwait(false);
+            if (!navigatedInPlace)
+            {
+                WaitForForegroundSettle("url");
+            }
+            return new ToolExecutionResult(true, navigatedInPlace
+                ? $"Navigated current {browserName} tab to {url}."
+                : $"Opened {url} in {browserName}.");
+        }
+
+        private static bool TryFocusExistingYouTubeWindow(out ToolExecutionResult result)
+        {
+            result = default!;
+            try
+            {
+                var fg = RunningWindowFinderService.Instance.GetCurrentForegroundApp();
+                if (fg != null && !string.IsNullOrWhiteSpace(fg.Title) &&
+                    fg.Title.Contains("YouTube", StringComparison.OrdinalIgnoreCase))
+                {
+                    result = new ToolExecutionResult(true, "YouTube is already open and focused.");
+                    return true;
+                }
+
+                var ytWindow = RunningWindowFinderService.Instance.GetRunningWindows()
+                    .FirstOrDefault(w => !string.IsNullOrWhiteSpace(w.Title) &&
+                                         w.Title.Contains("YouTube", StringComparison.OrdinalIgnoreCase));
+
+                if (ytWindow != null)
+                {
+                    RunningWindowFinderService.Instance.SwitchToWindow(ytWindow);
+                    result = new ToolExecutionResult(true, "YouTube is already open and focused.");
+                    return true;
+                }
+            }
+            catch { }
+
+            return false;
         }
 
         // ── 3. Folder Navigation ───────────────────────────────────────────
@@ -978,7 +1635,497 @@ namespace DynamicIsland.App.Services
             return found;
         }
 
-        // ── 8. System Information ──────────────────────────────────────────
+        // ── 8. System Information & UI Screen Guidance ────────────────────
+
+        public static void RequestClearOverlay() => ClearOverlayRequested?.Invoke();
+
+        public static void RequestOverlayHighlight(System.Windows.Rect bounds, string label)
+            => OverlayHighlightRequested?.Invoke(bounds, label);
+
+        private static ToolExecutionResult ExecuteInspectUiTree(JsonElement args)
+        {
+            string? query = null;
+            if (args.ValueKind == JsonValueKind.Object)
+            {
+                if (!TryGetOptionalString(args, "query", out query))
+                {
+                    return new ToolExecutionResult(false, "Invalid 'query' argument for inspect_ui_tree: expected string.");
+                }
+            }
+
+            if (UiInspectionHandler != null)
+            {
+                var mock = UiInspectionHandler();
+                if (mock != null) return mock;
+            }
+
+            string uiJson = UiAutomationService.GetForegroundUiTreeJson(UiAutomationService.MaxElements, query);
+            if (uiJson == "[]")
+            {
+                return new ToolExecutionResult(true, string.IsNullOrWhiteSpace(query)
+                    ? "No interactive UI elements found in the current foreground window."
+                    : $"No interactive UI elements matching '{query}' were found.");
+            }
+            return new ToolExecutionResult(true, uiJson);
+        }
+
+        private static ToolExecutionResult ExecuteHighlightScreenElement(JsonElement args)
+        {
+            if (args.ValueKind != JsonValueKind.Object)
+            {
+                return new ToolExecutionResult(false, "Invalid arguments for highlight_screen_element: expected JSON object.");
+            }
+
+            if (!TryGetFiniteNumber(args, "x", out double x) ||
+                !TryGetFiniteNumber(args, "y", out double y) ||
+                !TryGetFiniteNumber(args, "width", out double width) ||
+                !TryGetFiniteNumber(args, "height", out double height))
+            {
+                return new ToolExecutionResult(false, "Missing or invalid numeric bounds (x, y, width, height) for highlight_screen_element.");
+            }
+
+            if (width <= 0 || height <= 0)
+            {
+                return new ToolExecutionResult(false, "Highlight width and height must be greater than 0.");
+            }
+
+            string label = "";
+            if (args.TryGetProperty("label", out var labelProp))
+            {
+                if (labelProp.ValueKind != JsonValueKind.String)
+                {
+                    return new ToolExecutionResult(false, "Invalid 'label' argument: expected string.");
+                }
+                label = labelProp.GetString()?.Trim() ?? "";
+            }
+
+            if (OverlayHighlightHandler != null)
+            {
+                var mock = OverlayHighlightHandler(x, y, width, height, label);
+                if (mock != null) return mock;
+            }
+
+            OverlayHighlightRequested?.Invoke(new System.Windows.Rect(x, y, width, height), label);
+            string displayLabel = string.IsNullOrEmpty(label) ? "screen element" : label;
+            return new ToolExecutionResult(true, $"Highlighted '{displayLabel}' at ({x:F0}, {y:F0}, {width:F0}x{height:F0}).");
+        }
+
+        private static readonly System.Text.RegularExpressions.Regex RiskyUiKeywordRegex = new(
+            @"\b(delete|remove|send|pay|buy|submit|confirm|uninstall)\b",
+            System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+        public static async Task<ToolExecutionResult> ExecuteConfirmedInvokeUiElementAsync(string rawArgsJson, CancellationToken ct = default)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(rawArgsJson);
+                return await ExecuteInvokeUiElementAsync(doc.RootElement, bypassConfirmation: true, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return new ToolExecutionResult(false, $"Failed to execute confirmed UI action: {ex.Message}");
+            }
+        }
+
+        private static async Task<ToolExecutionResult> ExecuteInvokeUiElementAsync(JsonElement args, bool bypassConfirmation, CancellationToken ct = default)
+        {
+            if (args.ValueKind != JsonValueKind.Object)
+            {
+                return new ToolExecutionResult(false, "Invalid arguments for invoke_ui_element: expected JSON object.");
+            }
+
+            if (!TryGetOptionalString(args, "automationId", out string? automationId) ||
+                !TryGetOptionalString(args, "name", out string? name) ||
+                !TryGetOptionalString(args, "controlType", out string? controlType))
+            {
+                return new ToolExecutionResult(false, "Invalid argument type for invoke_ui_element: expected string values.");
+            }
+
+            if (string.IsNullOrWhiteSpace(automationId) && string.IsNullOrWhiteSpace(name))
+            {
+                return new ToolExecutionResult(false, "Please specify 'name' or 'automationId' for invoke_ui_element.");
+            }
+
+            string displayTarget = !string.IsNullOrWhiteSpace(name) ? name.Trim() : automationId!.Trim();
+
+            if (!bypassConfirmation &&
+                (RiskyUiKeywordRegex.IsMatch(displayTarget) ||
+                 (!string.IsNullOrWhiteSpace(automationId) && RiskyUiKeywordRegex.IsMatch(automationId))))
+            {
+                if (UiInvokeHandler == null)
+                {
+                    var previewBounds = UiAutomationService.GetForegroundElements()
+                        .FirstOrDefault(e =>
+                            (!string.IsNullOrWhiteSpace(automationId) && string.Equals(e.AutomationId, automationId.Trim(), StringComparison.OrdinalIgnoreCase)) ||
+                            (!string.IsNullOrWhiteSpace(name) && string.Equals(e.Name, name.Trim(), StringComparison.OrdinalIgnoreCase)));
+
+                    if (previewBounds != null && previewBounds.Width > 0 && previewBounds.Height > 0)
+                    {
+                        OverlayHighlightRequested?.Invoke(
+                            new System.Windows.Rect(previewBounds.X, previewBounds.Y, previewBounds.Width, previewBounds.Height),
+                            $"Confirm: {displayTarget}");
+                    }
+                }
+
+                return new ToolExecutionResult(
+                    Success: true,
+                    ResultMessage: $"Click '{displayTarget}'? Say 'yes' or 'confirm' to proceed.",
+                    RequiresConfirmation: true,
+                    PendingAction: "invoke_ui_element",
+                    PendingTarget: args.GetRawText());
+            }
+
+            if (UiInvokeHandler != null)
+            {
+                var mock = UiInvokeHandler(automationId, name, controlType);
+                if (mock != null) return mock;
+            }
+
+            var res = await UiAutomationService.InvokeElementAsync(automationId, name, controlType, ct).ConfigureAwait(false);
+            if (res.Success && !res.Bounds.IsEmpty && res.Bounds.Width > 0 && res.Bounds.Height > 0)
+            {
+                OverlayHighlightRequested?.Invoke(res.Bounds, $"Clicked: {res.MatchedName}");
+            }
+            return new ToolExecutionResult(res.Success, res.Message);
+        }
+
+        private static ToolExecutionResult ExecuteSetUiElementText(JsonElement args)
+        {
+            if (args.ValueKind != JsonValueKind.Object)
+            {
+                return new ToolExecutionResult(false, "Invalid arguments for set_ui_element_text: expected JSON object.");
+            }
+
+            if (!TryGetOptionalString(args, "automationId", out string? automationId) ||
+                !TryGetOptionalString(args, "name", out string? name))
+            {
+                return new ToolExecutionResult(false, "Invalid argument type for set_ui_element_text: expected string values.");
+            }
+
+            if (!args.TryGetProperty("text", out var textProp) || textProp.ValueKind != JsonValueKind.String)
+            {
+                return new ToolExecutionResult(false, "Missing or invalid 'text' argument for set_ui_element_text: expected string.");
+            }
+
+            string text = textProp.GetString() ?? "";
+
+            if (string.IsNullOrWhiteSpace(automationId) && string.IsNullOrWhiteSpace(name))
+            {
+                return new ToolExecutionResult(false, "Please specify 'name' or 'automationId' for set_ui_element_text.");
+            }
+
+            if (UiSetTextHandler != null)
+            {
+                var mock = UiSetTextHandler(automationId, name, text);
+                if (mock != null) return mock;
+            }
+
+            var res = UiAutomationService.SetElementText(automationId, name, text);
+            if (res.Success && !res.Bounds.IsEmpty && res.Bounds.Width > 0 && res.Bounds.Height > 0)
+            {
+                OverlayHighlightRequested?.Invoke(res.Bounds, $"Typed: {res.MatchedName}");
+            }
+            return new ToolExecutionResult(res.Success, res.Message);
+        }
+
+        private static async Task<ToolExecutionResult> ExecuteClickScreenCoordinatesAsync(JsonElement args, CancellationToken ct)
+        {
+            if (args.ValueKind != JsonValueKind.Object)
+                return new ToolExecutionResult(false, "Invalid arguments for click_screen_coordinates: expected JSON object.");
+
+            if (!TryGetFiniteNumber(args, "x", out double x) ||
+                !TryGetFiniteNumber(args, "y", out double y))
+            {
+                return new ToolExecutionResult(false, "Missing or invalid numeric coordinates (x, y) for click_screen_coordinates.");
+            }
+
+            if (!TryGetOptionalString(args, "button", out string? button) ||
+                !TryGetOptionalString(args, "label", out string? label))
+            {
+                return new ToolExecutionResult(false, "Invalid argument type for click_screen_coordinates: expected string.");
+            }
+
+            string normButton = string.IsNullOrWhiteSpace(button) ? "left" : button.Trim().ToLowerInvariant();
+            if (normButton is not ("left" or "right"))
+            {
+                return new ToolExecutionResult(false, $"Unsupported mouse button '{button}'. Use 'left' or 'right'.");
+            }
+
+            if (MouseClickHandler != null)
+            {
+                var mock = MouseClickHandler(x, y, normButton, label);
+                if (mock != null) return mock;
+            }
+
+            return await MouseAutomationService.ClickAtAsync(x, y, normButton, label, ct).ConfigureAwait(false);
+        }
+
+        private static async Task<ToolExecutionResult> ExecuteScrollScreenAsync(JsonElement args, CancellationToken ct)
+        {
+            if (args.ValueKind != JsonValueKind.Object)
+                return new ToolExecutionResult(false, "Invalid arguments for scroll_screen: expected JSON object.");
+
+            if (!args.TryGetProperty("direction", out var dirProp) || dirProp.ValueKind != JsonValueKind.String)
+                return new ToolExecutionResult(false, "Missing or invalid 'direction' for scroll_screen: expected 'down' or 'up'.");
+
+            string? rawDir = dirProp.GetString();
+            string normDir = string.IsNullOrWhiteSpace(rawDir) ? string.Empty : rawDir.Trim().ToLowerInvariant();
+            if (normDir is not ("down" or "up"))
+                return new ToolExecutionResult(false, $"Unsupported scroll direction '{rawDir}'. Use 'down' or 'up'.");
+
+            int amount = 3;
+            if (args.TryGetProperty("amount", out var amountProp) && amountProp.ValueKind != JsonValueKind.Null)
+            {
+                if (amountProp.ValueKind != JsonValueKind.Number || !amountProp.TryGetInt32(out int parsedAmount))
+                    return new ToolExecutionResult(false, "Invalid 'amount' for scroll_screen: expected integer.");
+                amount = Math.Clamp(parsedAmount, 1, 10);
+            }
+
+            if (ScrollHandler != null)
+            {
+                var mock = ScrollHandler(normDir, amount);
+                if (mock != null) return mock;
+            }
+
+            return await MouseAutomationService.ScrollAsync(normDir, amount, ct).ConfigureAwait(false);
+        }
+
+        private static async Task<ToolExecutionResult> ExecuteDragScreenCoordinatesAsync(JsonElement args, CancellationToken ct)
+        {
+            if (args.ValueKind != JsonValueKind.Object)
+                return new ToolExecutionResult(false, "Invalid arguments for drag_screen_coordinates: expected JSON object.");
+
+            if (!TryGetFiniteNumber(args, "startX", out double startX) ||
+                !TryGetFiniteNumber(args, "startY", out double startY) ||
+                !TryGetFiniteNumber(args, "endX", out double endX) ||
+                !TryGetFiniteNumber(args, "endY", out double endY))
+            {
+                return new ToolExecutionResult(false, "Missing or invalid numeric coordinates (startX, startY, endX, endY) for drag_screen_coordinates.");
+            }
+
+            if (!TryGetOptionalString(args, "button", out string? button) ||
+                !TryGetOptionalString(args, "label", out string? label))
+            {
+                return new ToolExecutionResult(false, "Invalid argument type for drag_screen_coordinates: expected string.");
+            }
+
+            string normButton = string.IsNullOrWhiteSpace(button) ? "left" : button.Trim().ToLowerInvariant();
+            if (normButton is not ("left" or "right"))
+            {
+                return new ToolExecutionResult(false, $"Unsupported mouse button '{button}'. Use 'left' or 'right'.");
+            }
+
+            if (MouseDragHandler != null)
+            {
+                var mock = MouseDragHandler(startX, startY, endX, endY, normButton, label);
+                if (mock != null) return mock;
+            }
+
+            return await MouseAutomationService.DragAsync(startX, startY, endX, endY, normButton, label, ct).ConfigureAwait(false);
+        }
+
+        private static async Task<ToolExecutionResult> ExecuteTypeTextAsync(JsonElement args, CancellationToken ct)
+        {
+            if (args.ValueKind != JsonValueKind.Object)
+                return new ToolExecutionResult(false, "Invalid arguments for type_text: expected JSON object.");
+
+            if (!args.TryGetProperty("text", out var textProp) || textProp.ValueKind != JsonValueKind.String)
+                return new ToolExecutionResult(false, "Missing or invalid 'text' argument for type_text: expected string.");
+
+            bool pressEnter = false;
+            if (args.TryGetProperty("pressEnter", out var enterProp))
+            {
+                if (enterProp.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                    return new ToolExecutionResult(false, "Invalid 'pressEnter' argument for type_text: expected boolean.");
+                pressEnter = enterProp.GetBoolean();
+            }
+
+            string text = textProp.GetString() ?? "";
+
+            if (TypeTextHandler != null)
+            {
+                var mock = TypeTextHandler(text, pressEnter);
+                if (mock != null) return mock;
+            }
+
+            return await MouseAutomationService.TypeTextAsync(text, pressEnter, ct).ConfigureAwait(false);
+        }
+
+        private static async Task<ToolExecutionResult> ExecutePressShortcutAsync(JsonElement args, CancellationToken ct)
+        {
+            if (args.ValueKind != JsonValueKind.Object)
+                return new ToolExecutionResult(false, "Invalid arguments for press_shortcut: expected JSON object.");
+
+            if (!args.TryGetProperty("shortcut", out var shortcutProp) || shortcutProp.ValueKind != JsonValueKind.String)
+                return new ToolExecutionResult(false, "Missing or invalid 'shortcut' argument for press_shortcut: expected string.");
+
+            string shortcut = shortcutProp.GetString()?.Trim() ?? "";
+            if (string.IsNullOrEmpty(shortcut))
+                return new ToolExecutionResult(false, "Shortcut cannot be empty.");
+
+            if (!MouseAutomationService.AllowedShortcuts.ContainsKey(shortcut.ToLowerInvariant()))
+                return new ToolExecutionResult(false, $"Shortcut '{shortcut}' is not in the safe allowlist.");
+
+            if (ShortcutHandler != null)
+            {
+                var mock = ShortcutHandler(shortcut.ToLowerInvariant());
+                if (mock != null) return mock;
+            }
+
+            return await MouseAutomationService.PressShortcutAsync(shortcut, ct).ConfigureAwait(false);
+        }
+
+        private static async Task<ToolExecutionResult> ExecuteWaitSecondsAsync(JsonElement args, CancellationToken ct)
+        {
+            if (args.ValueKind != JsonValueKind.Object)
+                return new ToolExecutionResult(false, "Invalid arguments for wait_seconds: expected JSON object.");
+
+            if (!TryGetFiniteNumber(args, "seconds", out double seconds))
+                return new ToolExecutionResult(false, "Missing or invalid numeric 'seconds' argument for wait_seconds.");
+
+            double clamped = Math.Clamp(seconds, 0.5, 5.0);
+
+            if (WaitSecondsHandler != null)
+            {
+                var mock = WaitSecondsHandler(clamped);
+                if (mock != null) return mock;
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(clamped), ct).ConfigureAwait(false);
+            return new ToolExecutionResult(true, $"Waited {clamped:F1} seconds.");
+        }
+
+        internal static string? TryCaptureCompactScreenForTurn()
+        {
+            if (ScreenCaptureHandler != null)
+            {
+                return ScreenCaptureHandler()?.ImageBase64;
+            }
+
+            if (System.Windows.Application.Current == null)
+            {
+                return null;
+            }
+
+            var cap = ScreenCaptureService.CaptureForegroundOrScreen(maxDimension: 1152);
+            return cap.Success && !string.IsNullOrWhiteSpace(cap.Base64Jpeg) ? cap.Base64Jpeg : null;
+        }
+
+        private static ToolExecutionResult ExecuteCaptureScreen()
+        {
+            if (ScreenCaptureHandler != null)
+            {
+                var mock = ScreenCaptureHandler();
+                if (mock != null) return mock;
+            }
+
+            var cap = ScreenCaptureService.CaptureForegroundOrScreen();
+            if (!cap.Success)
+            {
+                return new ToolExecutionResult(false, cap.Message);
+            }
+
+            return new ToolExecutionResult(true, cap.Message, ImageBase64: cap.Base64Jpeg);
+        }
+
+        private static ToolExecutionResult ExecuteGetActiveContext()
+        {
+            if (ActiveContextHandler != null)
+            {
+                var mock = ActiveContextHandler();
+                if (mock != null) return mock;
+            }
+
+            string json = UiAutomationService.GetActiveContextJson();
+            return new ToolExecutionResult(true, json);
+        }
+
+        private static ToolExecutionResult ExecuteManageTimer(JsonElement args)
+        {
+            if (!TryGetOptionalString(args, "action", out string? action) || string.IsNullOrWhiteSpace(action))
+            {
+                return new ToolExecutionResult(false, "Please specify a timer action ('start', 'status', or 'cancel').");
+            }
+
+            switch (action.Trim().ToLowerInvariant())
+            {
+                case "start":
+                {
+                    double minutes = args.TryGetProperty("minutes", out var mProp) && mProp.ValueKind == JsonValueKind.Number && mProp.TryGetDouble(out double m) ? m : 0;
+                    double seconds = args.TryGetProperty("seconds", out var sProp) && sProp.ValueKind == JsonValueKind.Number && sProp.TryGetDouble(out double s) ? s : 0;
+                    double totalSeconds = (minutes * 60) + seconds;
+                    if (totalSeconds <= 0 || double.IsNaN(totalSeconds) || double.IsInfinity(totalSeconds))
+                    {
+                        return new ToolExecutionResult(false, "Please specify a positive timer duration.");
+                    }
+
+                    TryGetOptionalString(args, "label", out string? label);
+                    var snap = FocusTimerService.Instance.StartTimer(TimeSpan.FromSeconds(totalSeconds), label);
+                    return new ToolExecutionResult(true, $"{snap.Label} started for {snap.FormattedRemaining}.");
+                }
+                case "status":
+                {
+                    var snap = FocusTimerService.Instance.GetStatus();
+                    return snap.IsActive
+                        ? new ToolExecutionResult(true, $"{snap.Label} has {snap.FormattedRemaining} remaining.")
+                        : new ToolExecutionResult(true, "No timer is currently running.");
+                }
+                case "cancel":
+                case "stop":
+                {
+                    bool cancelled = FocusTimerService.Instance.CancelTimer();
+                    return cancelled
+                        ? new ToolExecutionResult(true, "Timer cancelled.")
+                        : new ToolExecutionResult(true, "No active timer to cancel.");
+                }
+                default:
+                    return new ToolExecutionResult(false, $"Unknown timer action '{action}'.");
+            }
+        }
+
+        private static bool TryGetOptionalString(JsonElement args, string propName, out string? value)
+        {
+            value = null;
+            if (!args.TryGetProperty(propName, out var prop) || prop.ValueKind == JsonValueKind.Null)
+                return true;
+
+            if (prop.ValueKind != JsonValueKind.String)
+                return false;
+
+            value = prop.GetString();
+            return true;
+        }
+
+        private static bool TryGetFiniteNumber(JsonElement args, string propName, out double value)
+        {
+            value = 0;
+            if (!args.TryGetProperty(propName, out var prop) || prop.ValueKind != JsonValueKind.Number)
+                return false;
+
+            if (!prop.TryGetDouble(out value))
+                return false;
+
+            return !double.IsNaN(value) && !double.IsInfinity(value);
+        }
+
+        private static ToolExecutionResult ExecuteListOpenWindows()
+        {
+            var windows = RunningWindowFinderService.Instance.GetRunningWindows();
+            if (windows.Count == 0)
+            {
+                return new ToolExecutionResult(true, "No open application windows found.");
+            }
+
+            var lines = windows
+                .Take(15)
+                .Select(w => $"- {w.AppDisplayName ?? w.ProcessName}: \"{w.Title}\"");
+
+            return new ToolExecutionResult(true, $"Open windows ({windows.Count}):\n{string.Join("\n", lines)}");
+        }
 
         private static ToolExecutionResult ExecuteGetSystemInfo(JsonElement args)
         {

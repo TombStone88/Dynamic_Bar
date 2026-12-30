@@ -33,6 +33,9 @@ namespace DynamicIsland.App.Services
         /// <summary>Raised when voice activity (speech) is first detected in the incoming audio.</summary>
         public event Action? SpeechDetected;
 
+        /// <summary>Raised on every audio chunk where voice energy exceeds the speech threshold.</summary>
+        public event Action? VoiceActivityDetected;
+
         /// <summary>Raised when the Faster-Whisper request times out.</summary>
         public event Action? WhisperTimeoutOccurred;
 
@@ -59,7 +62,7 @@ namespace DynamicIsland.App.Services
 
         private DateTime _lastSpeechTime = DateTime.MinValue;
         private const double VoiceActivityRmsThreshold = 60.0;
-        private static readonly TimeSpan TrailingSilenceToFinalize = TimeSpan.FromMilliseconds(500);
+        private static readonly TimeSpan TrailingSilenceToFinalize = TimeSpan.FromMilliseconds(1800);
 
         private int _utteranceChunkCount;
         private double _utteranceRmsSum;
@@ -185,13 +188,18 @@ namespace DynamicIsland.App.Services
                 maxRms = _utteranceMaxRms;
                 speechDetected = _hasDetectedSpeech;
 
-                if (_audioAccumulator.Length >= 3200 && !_isTranscribing)
+                if (speechDetected && _audioAccumulator.Length >= 3200 && !_isTranscribing)
                 {
                     _isTranscribing = true;
                     pcmBytesToFinalize = _audioAccumulator.ToArray();
                     _audioAccumulator.SetLength(0);
                     sessionId = _activeSessionId;
                     ct = _transcriptionCts?.Token ?? CancellationToken.None;
+                }
+                else
+                {
+                    // Avoid sending pure silence/noise to Whisper when no speech was detected.
+                    _audioAccumulator.SetLength(0);
                 }
             }
 
@@ -256,6 +264,7 @@ namespace DynamicIsland.App.Services
                     }
                     _hasDetectedSpeech = true;
                     _lastSpeechTime = DateTime.UtcNow;
+                    VoiceActivityDetected?.Invoke();
                 }
 
                 // Silence endpointing: speech occurred and user paused for >= 500ms
@@ -340,6 +349,7 @@ namespace DynamicIsland.App.Services
                         double confidence = normResult.Confidence;
 
                         BuddyDiagnostics.Log("VoiceEngine", $"Faster-Whisper finalized in {sw.ElapsedMilliseconds}ms: \"{text}\" (Raw: \"{result.Text}\", ASR Conf: {result.Confidence:F2}, Logprob: {result.AvgLogprob:F2}, Uncertain: {result.IsUncertain}, Clarification: {normResult.RequiresClarification})");
+                        BuddyDiagnostics.LogBrainTrace("VoiceEngine", $"[ASR] Raw='{result.Text}' Normalized='{text}' Confidence={result.Confidence:F2}");
 
                         SpeechRecognized?.Invoke(text, confidence);
                         return;

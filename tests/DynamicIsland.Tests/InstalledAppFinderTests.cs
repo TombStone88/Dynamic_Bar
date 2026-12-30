@@ -196,7 +196,7 @@ namespace DynamicIsland.Tests
             Assert.False(wasLaunched);
             var lastState = states.LastOrDefault();
             Assert.NotNull(lastState);
-            Assert.Equal(BrainState.Completed, lastState.State);
+            Assert.Equal(BrainState.AwaitingConfirmation, lastState.State);
             Assert.Equal("I couldn't find nonexistentsuperappxyz on this PC.", lastState.ResultText);
         }
 

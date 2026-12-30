@@ -226,6 +226,47 @@
                 </Grid>
             </Grid>
         </Border>
+
+        <!-- Floating Transcript Overflow Bubble (shown below pill when text exceeds compact width or feedback is available) -->
+        <Popup x:Name="TranscriptOverflowPopup"
+               PlacementTarget="{Binding ElementName=IslandShell}"
+               Placement="Bottom"
+               HorizontalOffset="0"
+               VerticalOffset="8"
+               AllowsTransparency="True"
+               StaysOpen="True"
+               IsOpen="False">
+            <Border MaxWidth="480"
+                    CornerRadius="14"
+                    Background="#EB0D0F16"
+                    BorderBrush="#33FFFFFF"
+                    BorderThickness="1"
+                    Padding="14,10">
+                <Border.Effect>
+                    <DropShadowEffect Color="Black" BlurRadius="18" ShadowDepth="4" Direction="270" Opacity="0.6" />
+                </Border.Effect>
+                <StackPanel>
+                    <TextBlock x:Name="OverflowSpeechText"
+                               Foreground="#F5F5F7"
+                               FontFamily="Segoe UI Variable Text"
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               TextWrapping="Wrap"
+                               Margin="0,0,0,4"
+                               Visibility="Collapsed" />
+                    <TextBlock x:Name="OverflowResultText"
+                               Foreground="#CBD5E1"
+                               FontFamily="Segoe UI Variable Text"
+                               FontSize="11.5"
+                               FontWeight="Normal"
+                               TextWrapping="Wrap"
+                               Visibility="Collapsed" />
+                    <controls:AssistantFeedbackControl x:Name="FeedbackSlot"
+                                                       Visibility="Collapsed"
+                                                       Margin="0,6,0,0" />
+                </StackPanel>
+            </Border>
+        </Popup>
     </Grid>
 </Grid>
 </Window>

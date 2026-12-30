@@ -371,6 +371,18 @@ namespace DynamicIsland.App.Native
             SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         }
 
+        public static void SetNoActivate(IntPtr hwnd, bool noActivate)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            var exStyle = (long)GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+            if (noActivate)
+                exStyle |= WS_EX_NOACTIVATE;
+            else
+                exStyle &= ~WS_EX_NOACTIVATE;
+            SetWindowLongPtr(hwnd, GWL_EXSTYLE, (IntPtr)exStyle);
+            SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+
         /// <summary>
         /// Checks if a foreground window is fullscreen.
         /// </summary>

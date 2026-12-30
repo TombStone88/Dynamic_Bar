@@ -111,7 +111,7 @@ namespace DynamicIsland.App.Services
                 DisplayName = "Notepad",
                 StandardNames = new[] { "notepad", "note pad" },
                 HighConfidencePhoneticVariations = new[] { "nodepad", "notepadd", "notepads", "not pad", "not paid", "not bad", "knot bad", "knot pad" },
-                MediumConfidencePhoneticVariations = Array.Empty<string>(),
+                MediumConfidencePhoneticVariations = new[] { "not bear", "not beer", "not pain", "not bed", "knot bed" },
                 Aliases = new[] { "text editor", "simple editor" }
             },
             new AppVocabularyEntry
@@ -707,6 +707,33 @@ namespace DynamicIsland.App.Services
             }
 
             return t;
+        }
+
+        /// <summary>
+        /// Matches a bare or slightly misheard app name (e.g. "not beer", "not bear", "not paid")
+        /// against the application vocabulary table without altering normal conversation.
+        /// </summary>
+        public static bool TryMatchAppPhonetic(string bareInput, out string displayName)
+        {
+            displayName = string.Empty;
+            if (string.IsNullOrWhiteSpace(bareInput)) return false;
+
+            string clean = WhitespaceRegex.Replace(bareInput.Trim().ToLowerInvariant(), " ");
+            clean = Regex.Replace(clean, @"^(the|my|a|an)\s+", "").Trim();
+
+            foreach (var entry in Vocabulary)
+            {
+                if (entry.StandardNames.Contains(clean, StringComparer.OrdinalIgnoreCase) ||
+                    entry.HighConfidencePhoneticVariations.Contains(clean, StringComparer.OrdinalIgnoreCase) ||
+                    entry.MediumConfidencePhoneticVariations.Contains(clean, StringComparer.OrdinalIgnoreCase) ||
+                    entry.Aliases.Contains(clean, StringComparer.OrdinalIgnoreCase))
+                {
+                    displayName = entry.DisplayName;
+                    return true;
+                }
+            }
+
+            return false;
         }
     }
 }

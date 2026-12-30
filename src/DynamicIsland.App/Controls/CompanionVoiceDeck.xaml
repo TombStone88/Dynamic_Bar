@@ -141,6 +141,7 @@
                        FontWeight="Medium"
                        FontSize="11"
                        Foreground="{StaticResource PrimaryTextBrush}"
+                       TextWrapping="NoWrap"
                        TextTrimming="CharacterEllipsis" />
 
             <!-- Execution Result / Sub-feedback -->
@@ -150,6 +151,7 @@
                        FontWeight="Normal"
                        FontSize="9.5"
                        Foreground="#8E8E93"
+                       TextWrapping="NoWrap"
                        TextTrimming="CharacterEllipsis"
                        Visibility="Collapsed"
                        Margin="0,1,0,0" />
