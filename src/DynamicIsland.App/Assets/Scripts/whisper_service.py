@@ -179,7 +179,15 @@ class WhisperRequestHandler(BaseHTTPRequestHandler):
 
                 audio_np = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
 
-                hotwords_header = (self.headers.get("X-Hotwords") or "").strip()[:400]
+                hotwords_b64 = (self.headers.get("X-Hotwords-B64") or "").strip()
+                if hotwords_b64:
+                    try:
+                        import base64
+                        hotwords_header = base64.b64decode(hotwords_b64).decode("utf-8", errors="ignore").strip()[:400]
+                    except Exception:
+                        hotwords_header = (self.headers.get("X-Hotwords") or "").strip()[:400]
+                else:
+                    hotwords_header = (self.headers.get("X-Hotwords") or "").strip()[:400]
 
                 # Thread-safe model transcription with Configuration C (No prompt, no prev text, optional dynamic hotwords)
                 with WhisperRequestHandler._model_lock:

@@ -218,10 +218,14 @@ namespace DynamicIsland.App.Services
                     return true;
                 }
 
+                if (_disposed) return false;
+
                 Task<bool> startupTask;
                 await _startupLock.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
+                    if (_disposed) return false;
+
                     // Double-check under lock in case another task completed startup
                     if (await CheckAvailabilityAsync(ct).ConfigureAwait(false))
                     {
@@ -241,10 +245,17 @@ namespace DynamicIsland.App.Services
                 }
                 finally
                 {
-                    _startupLock.Release();
+                    if (!_disposed)
+                    {
+                        try { _startupLock.Release(); } catch (ObjectDisposedException) { }
+                    }
                 }
 
                 return await startupTask.ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
             }
             catch (OperationCanceledException)
             {
@@ -475,7 +486,14 @@ namespace DynamicIsland.App.Services
                 string hotwords = InstalledAppFinderService.Instance.BuildWhisperHotwordsHint();
                 if (!string.IsNullOrWhiteSpace(hotwords))
                 {
-                    content.Headers.TryAddWithoutValidation("X-Hotwords", hotwords);
+                    string b64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(hotwords));
+                    content.Headers.TryAddWithoutValidation("X-Hotwords-B64", b64);
+
+                    string asciiHotwords = new string(hotwords.Where(c => c >= 32 && c <= 126).ToArray()).Trim();
+                    if (!string.IsNullOrWhiteSpace(asciiHotwords))
+                    {
+                        content.Headers.TryAddWithoutValidation("X-Hotwords", asciiHotwords);
+                    }
                 }
 
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -534,17 +552,32 @@ namespace DynamicIsland.App.Services
 
         private static string ResolvePythonPath()
         {
+            string baseDir = AppContext.BaseDirectory;
+            string bundledPython = Path.Combine(baseDir, "PythonRuntime", "python.exe");
+            if (File.Exists(bundledPython))
+                return bundledPython;
+
+            // Check local .venv / venv walking up from BaseDirectory (dev runs)
+            string? dir = baseDir;
+            for (int i = 0; i < 5 && !string.IsNullOrEmpty(dir); i++)
+            {
+                string venvPy = Path.Combine(dir, ".venv", "Scripts", "python.exe");
+                if (File.Exists(venvPy))
+                    return venvPy;
+                dir = Path.GetDirectoryName(dir);
+            }
+
             string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             string[] candidates =
             {
-                Path.Combine(localApp, @"Programs\Python\Python314\python.exe"),
-                Path.Combine(localApp, @"Programs\Python\Python313\python.exe"),
                 Path.Combine(localApp, @"Programs\Python\Python312\python.exe"),
                 Path.Combine(localApp, @"Programs\Python\Python311\python.exe"),
+                Path.Combine(localApp, @"Programs\Python\Python313\python.exe"),
+                Path.Combine(localApp, @"Programs\Python\Python314\python.exe"),
                 Path.Combine(localApp, @"Programs\Python\Python310\python.exe"),
-                @"C:\Python314\python.exe",
                 @"C:\Python312\python.exe",
                 @"C:\Python311\python.exe",
+                @"C:\Python314\python.exe",
                 "python.exe"
             };
 

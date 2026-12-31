@@ -145,6 +145,8 @@ namespace DynamicIsland.App.Services
         /// </summary>
         public static Func<ToolExecutionResult?>? ActiveContextHandler { get; set; }
 
+        public static IntPtr LastActiveWindowHandle { get; set; } = IntPtr.Zero;
+
         // ── Safe Intelligence Tool Allowlist & Definitions ──────────────────
 
         public static readonly IReadOnlySet<string> AllowedIntelligenceTools = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -152,8 +154,16 @@ namespace DynamicIsland.App.Services
             "get_system_info",
             "list_open_windows",
             "open_application",
+            "open_installed_app",
             "open_url",
             "search_web",
+            "open_folder",
+            "open_file",
+            "find_files",
+            "open_project_in_vscode",
+            "window_control",
+            "control_media",
+            "set_assistant_settings",
             "inspect_ui_tree",
             "get_active_context",
             "highlight_screen_element",
@@ -224,7 +234,7 @@ namespace DynamicIsland.App.Services
                 new()
                 {
                     Name = "search_web",
-                    Description = "Searches Google or YouTube. Automatically opens in the currently active browser.",
+                    Description = "Searches Google or YouTube. Opens in your default browser (Edge) in a new tab by default unless new_tab=false.",
                     Parameters = new
                     {
                         type = "object",
@@ -239,12 +249,12 @@ namespace DynamicIsland.App.Services
                             {
                                 type = "string",
                                 @enum = new[] { "google", "youtube" },
-                                description = "Use 'google' by default unless the user explicitly asks for YouTube/videos. Automatically opens in the currently active browser."
+                                description = "Use 'google' by default unless the user explicitly asks for YouTube/videos."
                             },
                             ["new_tab"] = new
                             {
                                 type = "boolean",
-                                description = "Set true only if user explicitly asks for a new tab; default false navigates the current browser tab if a browser is in foreground."
+                                description = "Default true (opens in a new tab of default browser). Set false only if user explicitly asks to replace current tab."
                             }
                         },
                         required = new[] { "query" }
@@ -253,7 +263,7 @@ namespace DynamicIsland.App.Services
                 new()
                 {
                     Name = "open_url",
-                    Description = "Opens or navigates to a specific URL. Navigates the current tab if a browser is in the foreground unless new_tab=true.",
+                    Description = "Opens a URL in your default browser (Edge) in a new tab by default unless new_tab=false.",
                     Parameters = new
                     {
                         type = "object",
@@ -267,7 +277,7 @@ namespace DynamicIsland.App.Services
                             ["new_tab"] = new
                             {
                                 type = "boolean",
-                                description = "Set true only if user explicitly asks for a new tab; default false navigates the current browser tab if a browser is in foreground."
+                                description = "Default true (opens in a new tab of default browser). Set false only if user explicitly asks to replace current tab."
                             }
                         },
                         required = new[] { "url" }
@@ -478,15 +488,150 @@ namespace DynamicIsland.App.Services
                         },
                         required = new[] { "action" }
                     }
+                },
+                new()
+                {
+                    Name = "window_control",
+                    Description = "Minimizes, maximizes, switches to, or gracefully closes an open window. Use target_app='this' for the active window, or pass window_handle/target_app.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["action"] = new
+                            {
+                                type = "string",
+                                @enum = new[] { "minimize", "maximize", "switch", "close", "close_all" },
+                                description = "Window action to perform."
+                            },
+                            ["target_app"] = new { type = "string", description = "App/window name, or 'this' for the active window." },
+                            ["window_handle"] = new { type = "string", description = "Optional exact HWND handle string from get_active_context or list_open_windows." }
+                        },
+                        required = new[] { "action" }
+                    }
+                },
+                new()
+                {
+                    Name = "control_media",
+                    Description = "Controls system media playback (play, pause, next, previous).",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["action"] = new
+                            {
+                                type = "string",
+                                @enum = new[] { "play", "pause", "next", "previous" },
+                                description = "Media playback action."
+                            }
+                        },
+                        required = new[] { "action" }
+                    }
+                },
+                new()
+                {
+                    Name = "set_assistant_settings",
+                    Description = "Mutes/unmutes the microphone or enables/disables 'Hey Buddy' wake word.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["mute_microphone"] = new { type = "boolean", description = "True to mute mic, false to unmute." },
+                            ["wake_word_enabled"] = new { type = "boolean", description = "True to enable wake word, false to disable." }
+                        }
+                    }
+                },
+                new()
+                {
+                    Name = "open_installed_app",
+                    Description = "Launches a specific installed application using its display name, launch target, or AUMID.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["app_name"] = new { type = "string", description = "Application display name." },
+                            ["launch_target"] = new { type = "string", description = "Executable or shell target." },
+                            ["aumid"] = new { type = "string", description = "Optional Store AppUserModelId." }
+                        },
+                        required = new[] { "app_name" }
+                    }
+                },
+                new()
+                {
+                    Name = "open_folder",
+                    Description = "Opens a standard Windows folder (downloads, documents, desktop, pictures, music, videos) or explicit folder path.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["folder_name"] = new { type = "string", description = "Folder name or path." }
+                        },
+                        required = new[] { "folder_name" }
+                    }
+                },
+                new()
+                {
+                    Name = "find_files",
+                    Description = "Searches user folders (Downloads, Documents, Desktop) for files or project directories.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["query"] = new { type = "string", description = "Search query or filename." },
+                            ["file_type"] = new { type = "string", description = "Optional type such as 'project' or extension." },
+                            ["search_location"] = new { type = "string", description = "Optional folder: 'downloads', 'documents', 'desktop'." }
+                        },
+                        required = new[] { "query" }
+                    }
+                },
+                new()
+                {
+                    Name = "open_file",
+                    Description = "Opens a file by path. Opening executable programs or scripts requires user confirmation.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["file_path"] = new { type = "string", description = "Full file path." }
+                        },
+                        required = new[] { "file_path" }
+                    }
+                },
+                new()
+                {
+                    Name = "open_project_in_vscode",
+                    Description = "Finds a project folder by name or path and opens it in Visual Studio Code.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["project_name_or_path"] = new { type = "string", description = "Project folder name or full path." }
+                        },
+                        required = new[] { "project_name_or_path" }
+                    }
                 }
             };
         }
 
         // ── Tool Dispatcher ────────────────────────────────────────────────
 
+        public static Task<ToolExecutionResult> ExecuteToolAsync(
+            string toolName,
+            JsonElement arguments,
+            CancellationToken ct = default)
+            => ExecuteToolAsync(toolName, arguments, bypassConfirmation: false, ct);
+
         public static async Task<ToolExecutionResult> ExecuteToolAsync(
             string toolName,
             JsonElement arguments,
+            bool bypassConfirmation,
             CancellationToken ct = default)
         {
             string rawArgs = arguments.ValueKind == JsonValueKind.Undefined ? "{}" : arguments.GetRawText();
@@ -501,19 +646,19 @@ namespace DynamicIsland.App.Services
                     "open_folder" => ExecuteOpenFolder(arguments),
                     "find_files" => await Task.Run(() => ExecuteFindFiles(arguments), ct),
                     "open_project_in_vscode" => await Task.Run(() => ExecuteOpenProjectInVsCode(arguments), ct),
-                    "open_file" => ExecuteOpenFile(arguments),
-                    "window_control" => ExecuteWindowControl(arguments),
+                    "open_file" => ExecuteOpenFile(arguments, bypassConfirmation),
+                    "window_control" => await ExecuteWindowControlAsync(arguments, bypassConfirmation).ConfigureAwait(false),
                     "list_open_windows" => ExecuteListOpenWindows(),
                     "inspect_ui_tree" => await Task.Run(() => ExecuteInspectUiTree(arguments), ct),
                     "get_active_context" => await Task.Run(ExecuteGetActiveContext, ct),
                     "highlight_screen_element" => ExecuteHighlightScreenElement(arguments),
-                    "invoke_ui_element" => await ExecuteInvokeUiElementAsync(arguments, bypassConfirmation: false, ct).ConfigureAwait(false),
-                    "set_ui_element_text" => await Task.Run(() => ExecuteSetUiElementText(arguments), ct),
-                    "click_screen_coordinates" => await ExecuteClickScreenCoordinatesAsync(arguments, ct),
-                    "drag_screen_coordinates" => await ExecuteDragScreenCoordinatesAsync(arguments, ct),
+                    "invoke_ui_element" => await ExecuteInvokeUiElementAsync(arguments, bypassConfirmation, ct).ConfigureAwait(false),
+                    "set_ui_element_text" => await Task.Run(() => ExecuteSetUiElementText(arguments, bypassConfirmation), ct),
+                    "click_screen_coordinates" => await ExecuteClickScreenCoordinatesAsync(arguments, bypassConfirmation, ct),
+                    "drag_screen_coordinates" => await ExecuteDragScreenCoordinatesAsync(arguments, bypassConfirmation, ct),
                     "scroll_screen" => await ExecuteScrollScreenAsync(arguments, ct),
-                    "type_text" => await ExecuteTypeTextAsync(arguments, ct),
-                    "press_shortcut" => await ExecutePressShortcutAsync(arguments, ct),
+                    "type_text" => await ExecuteTypeTextAsync(arguments, bypassConfirmation, ct),
+                    "press_shortcut" => await ExecutePressShortcutAsync(arguments, bypassConfirmation, ct),
                     "wait_seconds" => await ExecuteWaitSecondsAsync(arguments, ct),
                     "capture_screen" => await Task.Run(ExecuteCaptureScreen, ct),
                     "manage_timer" => ExecuteManageTimer(arguments),
@@ -1126,7 +1271,7 @@ namespace DynamicIsland.App.Services
         {
             string query = GetStringProperty(args, "query");
             string engine = GetStringProperty(args, "engine").ToLowerInvariant();
-            bool newTab = GetOptionalBoolProperty(args, "new_tab", false);
+            bool newTab = GetOptionalBoolProperty(args, "new_tab", true);
 
             if (string.IsNullOrWhiteSpace(query))
             {
@@ -1196,7 +1341,7 @@ namespace DynamicIsland.App.Services
                 return existingYt;
             }
 
-            bool newTab = GetOptionalBoolProperty(args, "new_tab", false);
+            bool newTab = GetOptionalBoolProperty(args, "new_tab", true);
             var (browserName, navigatedInPlace) = await LaunchUrlInActiveOrDefaultBrowserAsync(url, newTab, ct).ConfigureAwait(false);
             if (!navigatedInPlace)
             {
@@ -1428,11 +1573,27 @@ namespace DynamicIsland.App.Services
 
         // ── 6. Open File ───────────────────────────────────────────────────
 
-        private static ToolExecutionResult ExecuteOpenFile(JsonElement args)
+        private static readonly HashSet<string> ExecutableOrScriptExtensions = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ".exe", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".scr", ".com", ".py", ".jar", ".msc"
+        };
+
+        private static ToolExecutionResult ExecuteOpenFile(JsonElement args, bool bypassConfirmation = false)
         {
             string filePath = GetStringProperty(args, "file_path");
             if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
                 return new ToolExecutionResult(false, $"File not found: '{filePath}'");
+
+            string ext = Path.GetExtension(filePath);
+            if (!bypassConfirmation && !string.IsNullOrEmpty(ext) && ExecutableOrScriptExtensions.Contains(ext))
+            {
+                return new ToolExecutionResult(
+                    Success: true,
+                    ResultMessage: $"Run program/script '{Path.GetFileName(filePath)}'? Say 'yes' or 'confirm' to proceed.",
+                    RequiresConfirmation: true,
+                    PendingAction: "open_file",
+                    PendingTarget: args.GetRawText());
+            }
 
             if (FileLaunchHandler != null)
             {
@@ -1446,12 +1607,13 @@ namespace DynamicIsland.App.Services
 
         // ── 7. Window Management ───────────────────────────────────────────
 
-        private static ToolExecutionResult ExecuteWindowControl(JsonElement args)
+        private static async Task<ToolExecutionResult> ExecuteWindowControlAsync(JsonElement args, bool bypassConfirmation = false)
         {
             string action = GetStringProperty(args, "action").ToLowerInvariant();
             string targetApp = GetStringProperty(args, "target_app");
+            string windowHandleStr = GetStringProperty(args, "window_handle");
 
-            if (DictationService.Instance.IsActive && (action is "minimize" or "maximize" or "switch" or "close"))
+            if (DictationService.Instance.IsActive && (action is "minimize" or "maximize" or "switch" or "close" or "close_all"))
             {
                 BuddyDiagnostics.Log("WindowsToolRegistry", $"Window action '{action}' blocked because DictationService is active.");
                 return new ToolExecutionResult(false, "Window commands are disabled during dictation mode.");
@@ -1475,7 +1637,9 @@ namespace DynamicIsland.App.Services
                             return new ToolExecutionResult(true, $"Minimized {targetApp}.");
                         }
                     }
-                    IntPtr fg = User32.GetForegroundWindow();
+                    IntPtr fg = LastActiveWindowHandle != IntPtr.Zero && User32.IsWindow(LastActiveWindowHandle)
+                        ? LastActiveWindowHandle
+                        : User32.GetForegroundWindow();
                     if (fg != IntPtr.Zero)
                     {
                         User32.ShowWindow(fg, User32.SW_MINIMIZE);
@@ -1507,22 +1671,112 @@ namespace DynamicIsland.App.Services
                     }
                     return new ToolExecutionResult(false, $"Could not find active window for '{targetApp}'.");
 
-                case "close":
+                case "close_all":
                     if (string.IsNullOrWhiteSpace(targetApp))
+                        return new ToolExecutionResult(false, "Please specify which application windows to close.");
+                    if (!bypassConfirmation)
+                    {
+                        return new ToolExecutionResult(
+                            Success: true,
+                            ResultMessage: $"Close all '{targetApp.Trim()}' windows? Say 'yes' or 'confirm' to proceed.",
+                            RequiresConfirmation: true,
+                            PendingAction: "close",
+                            PendingTarget: targetApp.Trim());
+                    }
+                    return await ExecuteConfirmedCloseAsync(targetApp).ConfigureAwait(false);
+
+                case "close":
+                    if (string.IsNullOrWhiteSpace(targetApp) && string.IsNullOrWhiteSpace(windowHandleStr))
                         return new ToolExecutionResult(false, "Please specify which application to close.");
 
-                    // Request confirmation for close action
-                    return new ToolExecutionResult(
-                        Success: true,
-                        ResultMessage: $"Close {targetApp.Trim()}? Say 'yes' or 'confirm' to proceed.",
-                        RequiresConfirmation: true,
-                        PendingAction: "close",
-                        PendingTarget: targetApp.Trim()
-                    );
+                    if (ConfirmedCloseHandler != null && !bypassConfirmation && !string.IsNullOrWhiteSpace(targetApp) &&
+                        !IsActiveWindowAlias(targetApp) && string.IsNullOrWhiteSpace(windowHandleStr))
+                    {
+                        return new ToolExecutionResult(
+                            Success: true,
+                            ResultMessage: $"Close {targetApp.Trim()}? Say 'yes' or 'confirm' to proceed.",
+                            RequiresConfirmation: true,
+                            PendingAction: "close",
+                            PendingTarget: targetApp.Trim());
+                    }
+
+                    if (bypassConfirmation)
+                    {
+                        return await ExecuteConfirmedCloseAsync(targetApp).ConfigureAwait(false);
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(windowHandleStr) || IsActiveWindowAlias(targetApp))
+                    {
+                        RunningWindowInfo? exactWin = null;
+                        if (long.TryParse(windowHandleStr, out long parsedHwnd) && parsedHwnd != 0)
+                        {
+                            var hPtr = new IntPtr(parsedHwnd);
+                            exactWin = RunningWindowFinderService.Instance.GetRunningWindows()
+                                .FirstOrDefault(w => w.Handle == hPtr);
+                        }
+
+                        if (exactWin == null && LastActiveWindowHandle != IntPtr.Zero && User32.IsWindow(LastActiveWindowHandle))
+                        {
+                            exactWin = RunningWindowFinderService.Instance.GetRunningWindows()
+                                .FirstOrDefault(w => w.Handle == LastActiveWindowHandle);
+                        }
+
+                        exactWin ??= RunningWindowFinderService.Instance.GetCurrentForegroundApp();
+                        if (exactWin == null)
+                            return new ToolExecutionResult(false, "No active window could be found to close.");
+
+                        if (IsProtectedWindowProcess(exactWin.ProcessName, exactWin.ProcessId))
+                            return new ToolExecutionResult(false, $"Cannot close system process {exactWin.ProcessName}.");
+
+                        var closeRes = await RunningWindowFinderService.Instance.CloseWindowGracefullyAsync(exactWin).ConfigureAwait(false);
+                        return new ToolExecutionResult(closeRes.Success, closeRes.Message);
+                    }
+
+                    var closeLookup = RunningWindowFinderService.Instance.FindMatchingWindows(targetApp);
+                    if (closeLookup.ResultType == WindowMatchResultType.NoMatch)
+                        return new ToolExecutionResult(false, $"{targetApp} isn't open.");
+
+                    if (closeLookup.ResultType == WindowMatchResultType.AmbiguousMatch && closeLookup.Candidates.Count > 1)
+                    {
+                        return new ToolExecutionResult(
+                            Success: true,
+                            ResultMessage: $"Found {closeLookup.Candidates.Count} open windows matching '{targetApp.Trim()}'. Close all of them? Say 'yes' or 'confirm' to proceed.",
+                            RequiresConfirmation: true,
+                            PendingAction: "close",
+                            PendingTarget: targetApp.Trim());
+                    }
+
+                    if (closeLookup.MatchedWindow != null)
+                    {
+                        if (IsProtectedWindowProcess(closeLookup.MatchedWindow.ProcessName, closeLookup.MatchedWindow.ProcessId))
+                            return new ToolExecutionResult(false, $"Cannot close system process {closeLookup.MatchedWindow.ProcessName}.");
+
+                        var singleRes = await RunningWindowFinderService.Instance.CloseWindowGracefullyAsync(closeLookup.MatchedWindow).ConfigureAwait(false);
+                        return new ToolExecutionResult(singleRes.Success, singleRes.Message);
+                    }
+
+                    return new ToolExecutionResult(false, $"Could not find open window for '{targetApp}'.");
 
                 default:
                     return new ToolExecutionResult(false, $"Unknown window action '{action}'");
             }
+        }
+
+        private static bool IsActiveWindowAlias(string? target)
+        {
+            if (string.IsNullOrWhiteSpace(target)) return false;
+            return target.Trim().ToLowerInvariant() is
+                "this" or "this window" or "this app" or "active" or "active window" or "current" or "current window";
+        }
+
+        private static bool IsProtectedWindowProcess(string? processName, uint processId)
+        {
+            if (processId == (uint)Environment.ProcessId) return true;
+            if (string.IsNullOrWhiteSpace(processName)) return false;
+            return RunningWindowFinderService.ProtectedProcesses.Contains(processName) ||
+                   string.Equals(processName, "explorer", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(processName, "DynamicIsland", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(processName, Process.GetCurrentProcess().ProcessName, StringComparison.OrdinalIgnoreCase);
         }
 
         public static async Task<ToolExecutionResult> ExecuteConfirmedCloseAsync(string targetApp)
@@ -1793,7 +2047,7 @@ namespace DynamicIsland.App.Services
             return new ToolExecutionResult(res.Success, res.Message);
         }
 
-        private static ToolExecutionResult ExecuteSetUiElementText(JsonElement args)
+        private static ToolExecutionResult ExecuteSetUiElementText(JsonElement args, bool bypassConfirmation = false)
         {
             if (args.ValueKind != JsonValueKind.Object)
             {
@@ -1832,7 +2086,14 @@ namespace DynamicIsland.App.Services
             return new ToolExecutionResult(res.Success, res.Message);
         }
 
-        private static async Task<ToolExecutionResult> ExecuteClickScreenCoordinatesAsync(JsonElement args, CancellationToken ct)
+        private static bool IsUnknownCoordinateLabel(string? label)
+        {
+            if (string.IsNullOrWhiteSpace(label)) return true;
+            string clean = label.Trim().ToLowerInvariant();
+            return clean is "unknown" or "coordinate" or "coordinates" or "point" or "screen" or "click" or "drag" or "target";
+        }
+
+        private static async Task<ToolExecutionResult> ExecuteClickScreenCoordinatesAsync(JsonElement args, bool bypassConfirmation, CancellationToken ct)
         {
             if (args.ValueKind != JsonValueKind.Object)
                 return new ToolExecutionResult(false, "Invalid arguments for click_screen_coordinates: expected JSON object.");
@@ -1853,6 +2114,16 @@ namespace DynamicIsland.App.Services
             if (normButton is not ("left" or "right"))
             {
                 return new ToolExecutionResult(false, $"Unsupported mouse button '{button}'. Use 'left' or 'right'.");
+            }
+
+            if (!bypassConfirmation && MouseClickHandler == null && IsUnknownCoordinateLabel(label))
+            {
+                return new ToolExecutionResult(
+                    Success: true,
+                    ResultMessage: $"Click at ({x:0}, {y:0}) with no known target? Say 'yes' or 'confirm' to proceed.",
+                    RequiresConfirmation: true,
+                    PendingAction: "click_screen_coordinates",
+                    PendingTarget: args.GetRawText());
             }
 
             if (MouseClickHandler != null)
@@ -1894,7 +2165,7 @@ namespace DynamicIsland.App.Services
             return await MouseAutomationService.ScrollAsync(normDir, amount, ct).ConfigureAwait(false);
         }
 
-        private static async Task<ToolExecutionResult> ExecuteDragScreenCoordinatesAsync(JsonElement args, CancellationToken ct)
+        private static async Task<ToolExecutionResult> ExecuteDragScreenCoordinatesAsync(JsonElement args, bool bypassConfirmation, CancellationToken ct)
         {
             if (args.ValueKind != JsonValueKind.Object)
                 return new ToolExecutionResult(false, "Invalid arguments for drag_screen_coordinates: expected JSON object.");
@@ -1919,6 +2190,16 @@ namespace DynamicIsland.App.Services
                 return new ToolExecutionResult(false, $"Unsupported mouse button '{button}'. Use 'left' or 'right'.");
             }
 
+            if (!bypassConfirmation && MouseDragHandler == null && IsUnknownCoordinateLabel(label))
+            {
+                return new ToolExecutionResult(
+                    Success: true,
+                    ResultMessage: $"Drag from ({startX:0}, {startY:0}) to ({endX:0}, {endY:0}) with no known target? Say 'yes' or 'confirm' to proceed.",
+                    RequiresConfirmation: true,
+                    PendingAction: "drag_screen_coordinates",
+                    PendingTarget: args.GetRawText());
+            }
+
             if (MouseDragHandler != null)
             {
                 var mock = MouseDragHandler(startX, startY, endX, endY, normButton, label);
@@ -1928,7 +2209,7 @@ namespace DynamicIsland.App.Services
             return await MouseAutomationService.DragAsync(startX, startY, endX, endY, normButton, label, ct).ConfigureAwait(false);
         }
 
-        private static async Task<ToolExecutionResult> ExecuteTypeTextAsync(JsonElement args, CancellationToken ct)
+        private static async Task<ToolExecutionResult> ExecuteTypeTextAsync(JsonElement args, bool bypassConfirmation, CancellationToken ct)
         {
             if (args.ValueKind != JsonValueKind.Object)
                 return new ToolExecutionResult(false, "Invalid arguments for type_text: expected JSON object.");
@@ -1946,6 +2227,16 @@ namespace DynamicIsland.App.Services
 
             string text = textProp.GetString() ?? "";
 
+            if (!bypassConfirmation && TypeTextHandler == null && pressEnter)
+            {
+                return new ToolExecutionResult(
+                    Success: true,
+                    ResultMessage: $"Type \"{text}\" and press Enter (which may send/submit)? Say 'yes' or 'confirm' to proceed.",
+                    RequiresConfirmation: true,
+                    PendingAction: "type_text",
+                    PendingTarget: args.GetRawText());
+            }
+
             if (TypeTextHandler != null)
             {
                 var mock = TypeTextHandler(text, pressEnter);
@@ -1955,7 +2246,12 @@ namespace DynamicIsland.App.Services
             return await MouseAutomationService.TypeTextAsync(text, pressEnter, ct).ConfigureAwait(false);
         }
 
-        private static async Task<ToolExecutionResult> ExecutePressShortcutAsync(JsonElement args, CancellationToken ct)
+        private static readonly HashSet<string> RiskyShortcuts = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "enter", "return", "alt+f4", "ctrl+w", "ctrl+shift+w", "del", "delete", "shift+del", "shift+delete"
+        };
+
+        private static async Task<ToolExecutionResult> ExecutePressShortcutAsync(JsonElement args, bool bypassConfirmation, CancellationToken ct)
         {
             if (args.ValueKind != JsonValueKind.Object)
                 return new ToolExecutionResult(false, "Invalid arguments for press_shortcut: expected JSON object.");
@@ -1969,6 +2265,16 @@ namespace DynamicIsland.App.Services
 
             if (!MouseAutomationService.AllowedShortcuts.ContainsKey(shortcut.ToLowerInvariant()))
                 return new ToolExecutionResult(false, $"Shortcut '{shortcut}' is not in the safe allowlist.");
+
+            if (!bypassConfirmation && ShortcutHandler == null && RiskyShortcuts.Contains(shortcut))
+            {
+                return new ToolExecutionResult(
+                    Success: true,
+                    ResultMessage: $"Press '{shortcut}' (which may send, close, or delete)? Say 'yes' or 'confirm' to proceed.",
+                    RequiresConfirmation: true,
+                    PendingAction: "press_shortcut",
+                    PendingTarget: args.GetRawText());
+            }
 
             if (ShortcutHandler != null)
             {

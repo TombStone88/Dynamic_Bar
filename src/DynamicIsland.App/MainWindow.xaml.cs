@@ -34,9 +34,6 @@ namespace DynamicIsland.App
         private bool _suppressHoverDwell;
 
         // ── Buddy Assistant State ─────────────────────────────
-        private DispatcherTimer? _silenceTimer;
-        private DispatcherTimer? _postSpeechSilenceTimer;
-        private DispatcherTimer? _noSpeechTimer;
         private DispatcherTimer? _assistantCollapseTimer;
         private readonly Stopwatch _speechStopwatch = new();
         private CancellationTokenSource? _activeBrainCts;
@@ -212,8 +209,7 @@ namespace DynamicIsland.App
                 _voiceEngine.SpeechRecognized += OnSpeechRecognized;
                 _voiceEngine.PartialResult += OnPartialResult;
                 _voiceEngine.ListeningStateChanged += OnListeningStateChanged;
-                _voiceEngine.SpeechDetected += OnSpeechDetected;
-                _voiceEngine.VoiceActivityDetected += OnVoiceActivityDetected;
+                _voiceEngine.NoSpeechTimedOut += OnVoiceNoSpeechTimedOut;
                 _voiceEngine.WhisperTimeoutOccurred += OnWhisperTimeoutOccurred;
 
                 // Pre-warm Faster-Whisper sidecar asynchronously
@@ -239,7 +235,7 @@ namespace DynamicIsland.App
                     _windowManager?.SetInputFocusable(isEditing);
                     if (isEditing)
                     {
-                        _noSpeechTimer?.Stop();
+                        _voiceEngine?.PauseEndpointingTimers();
                         _assistantCollapseTimer?.Stop();
                         FeedbackSlot.FocusInput();
                     }
@@ -311,8 +307,6 @@ namespace DynamicIsland.App
                 {
                     BuddyDiagnostics.Log("MainWindow", "Ctrl+Q pressed while dictation active. Turning dictation off.");
                     DictationService.Instance.Stop("ctrl_q_hotkey");
-                    _silenceTimer?.Stop();
-                _noSpeechTimer?.Stop();
                     _assistantCollapseTimer?.Stop();
                     _voiceEngine?.StopListening();
                     _audioCaptureService.SetRoute(AudioRoute.None);
@@ -361,9 +355,6 @@ namespace DynamicIsland.App
             BuddyDiagnostics.Log("MainWindow", $"Kill switch triggered ({reason}). Cancelling active brain session and clearing overlay.");
             _currentVoiceSessionId++;
             _isBrainExecuting = false;
-            _postSpeechSilenceTimer?.Stop();
-            _noSpeechTimer?.Stop();
-            _silenceTimer?.Stop();
             _activeBrainCts?.Cancel();
             _overlayWindow?.ClearHighlight();
             FeedbackSlot.ClearContext();
@@ -1139,9 +1130,6 @@ namespace DynamicIsland.App
         {
             Dispatcher.Invoke(() =>
             {
-                // Do not interrupt active full-screen gaming telemetry
-                if (_isGameActive) return;
-
                 // Capture last non-Buddy foreground window before activating
                 IntPtr fg = User32.GetForegroundWindow();
                 if (fg != IntPtr.Zero)
@@ -1150,6 +1138,7 @@ namespace DynamicIsland.App
                     if (pid != 0 && pid != (uint)Environment.ProcessId)
                     {
                         _lastNonBuddyHwnd = fg;
+                        WindowsToolRegistry.LastActiveWindowHandle = fg;
                     }
                 }
 
@@ -1158,12 +1147,9 @@ namespace DynamicIsland.App
                 // 1. Reveal island immediately if hidden
                 RevealIsland(immediate: true);
 
-                // 2. Cancel pending collapse, silence, and auto-hide timers
+                // 2. Cancel pending collapse and auto-hide timers
                 _autoHideTimer?.Stop();
                 _assistantCollapseTimer?.Stop();
-                _silenceTimer?.Stop();
-                _noSpeechTimer?.Stop();
-                _noSpeechTimer?.Stop();
 
                 // 3. Cancel any in-flight brain processing and reset session token
                 _currentVoiceSessionId++;
@@ -1332,9 +1318,6 @@ namespace DynamicIsland.App
                 long speechMs = _speechStopwatch.ElapsedMilliseconds;
                 _speechStopwatch.Stop();
 
-                _silenceTimer?.Stop();
-                _noSpeechTimer?.Stop();
-
                 if (!DictationService.Instance.IsActive)
                 {
                     _voiceEngine.StopListening();
@@ -1356,8 +1339,6 @@ namespace DynamicIsland.App
                     {
                         BuddyDiagnostics.Log("MainWindow", "User commanded: stop dictation.");
                         DictationService.Instance.Stop("phrase_stop_dictation");
-                        _silenceTimer?.Stop();
-                _noSpeechTimer?.Stop();
                         _assistantCollapseTimer?.Stop();
                         _voiceEngine.StopListening();
                         _audioCaptureService.SetRoute(AudioRoute.None);
@@ -1402,8 +1383,6 @@ namespace DynamicIsland.App
                 {
                     BuddyDiagnostics.Log("MainWindow", "User commanded: start dictation.");
                     _assistantCollapseTimer?.Stop();
-                    _silenceTimer?.Stop();
-                _noSpeechTimer?.Stop();
 
                     IntPtr targetHwnd = _lastNonBuddyHwnd;
                     if (targetHwnd == IntPtr.Zero)
@@ -1459,50 +1438,28 @@ namespace DynamicIsland.App
                     BuddyDiagnostics.Log("MainWindow", $"User commanded session exit: \"{text}\" (normalized: \"{normalizedForExit}\").");
                     _voiceEngine.StopListening();
                     _audioCaptureService.SetRoute(AudioRoute.None);
-                    _silenceTimer?.Stop();
-                    _postSpeechSilenceTimer?.Stop();
-                    _noSpeechTimer?.Stop();
                     _buddyBrain?.ClearPendingConfirmation();
                     VoiceSlot.SetState(AssistantVisualState.Ready, "Session ended", "");
                     ScheduleAssistantReturnToReady(TimeSpan.FromSeconds(0.6));
                     return;
                 }
 
-                // Confidence separation & calibration (Phase 5) + standalone local AutoCorrectionService
+                // Personal ASR corrections only (no hardcoded CommonRules or phrase guesswork)
+                VoiceSlot.SetEngineTag(_voiceEngine.LastRecognitionEngine);
                 double asrConfidence = confidence;
                 var autoCorrection = DynamicIsland.App.Learning.Services.AutoCorrectionService.Instance
-                    .Correct(text, asrConfidence);
+                    .Correct(text, asrConfidence, useCommonRules: false);
                 string effectiveText = autoCorrection.CorrectedTranscript;
-                var normResult = BuddySpeechNormalizer.Normalize(effectiveText, asrConfidence);
                 if (autoCorrection.WasCorrected)
                 {
                     BuddyDiagnostics.Log("MainWindow", $"[AutoCorrection] Raw='{text}' -> Corrected='{effectiveText}'");
                     BuddyDiagnostics.LogBrainTrace("MainWindow", $"[AutoCorrection] Raw='{text}' Corrected='{effectiveText}' Sources=[{string.Join(",", autoCorrection.AppliedSources)}]");
                 }
-                string normalizedText = normResult.NormalizedTranscript;
 
-                bool isDeterministic = BuddyBrain.IsDeterministicCommand(normalizedText) || BuddyBrain.IsDeterministicCommand(text);
-
-                // Case A: Truly unintelligible ASR (< 0.25) -> allow deterministic/fuzzy command guesses before rejecting
+                // Only reject truly unintelligible speech (< 0.25) when nothing was heard clearly
                 if (asrConfidence < 0.25)
                 {
-                    if (isDeterministic)
-                    {
-                        BuddyDiagnostics.Log("MainWindow", $"Low confidence ({asrConfidence:F2}) but matched deterministic command \"{normalizedText}\". Routing to BuddyBrain.");
-                    }
-                    else if (BuddyBrain.TryGuessIntendedCommand(normalizedText, out string guessedCmd))
-                    {
-                        BuddyDiagnostics.Log("MainWindow", $"Low confidence ({asrConfidence:F2}) for \"{text}\" -> guessing \"{guessedCmd}\".");
-                        _consecutiveRepeatPrompts = 0;
-                        _buddyBrain.SetPendingClarification(guessedCmd);
-                        VoiceSlot.SetState(AssistantVisualState.AwaitingConfirmation, text, $"I guess you're trying to say \"{guessedCmd}\".");
-                        _voiceEngine.StartListening();
-                        _audioCaptureService.SetRoute(AudioRoute.SpeechRecognition);
-                        _speechStopwatch.Restart();
-                        StartSessionTimeout(noSpeechTimeout: VoiceEndpointingPolicy.ConfirmationNoSpeechTimeout);
-                        return;
-                    }
-                    else if (_consecutiveRepeatPrompts < 1)
+                    if (_consecutiveRepeatPrompts < 1)
                     {
                         _consecutiveRepeatPrompts++;
                         BuddyDiagnostics.Log("MainWindow", $"Acoustic confidence too low ({asrConfidence:F2}) for \"{text}\". Asking user to repeat.");
@@ -1524,43 +1481,13 @@ namespace DynamicIsland.App
 
                 _consecutiveRepeatPrompts = 0;
 
-                // Case B: Normalizer explicitly detected phonetic ambiguity requiring clarification
-                if (normResult.RequiresClarification && !string.IsNullOrEmpty(normResult.ClarificationTarget) && string.IsNullOrEmpty(_buddyBrain.PendingAction))
-                {
-                    string prompt = normResult.ClarificationPrompt ?? $"Did you mean \"{normResult.ClarificationTarget}\"?";
-                    BuddyDiagnostics.Log("MainWindow", $"Normalizer flagged ambiguity: \"{text}\" -> \"{normResult.ClarificationTarget}\". Triggering clarification.");
-                    VoiceSlot.SetState(AssistantVisualState.AwaitingConfirmation, prompt, "Say 'yes' to proceed, 'no' to cancel, or say your command again.");
-                    _buddyBrain.SetPendingClarification(normResult.ClarificationTarget);
-
-                    _voiceEngine.StartListening();
-                    _audioCaptureService.SetRoute(AudioRoute.SpeechRecognition);
-                    _speechStopwatch.Restart();
-                    StartSessionTimeout(noSpeechTimeout: VoiceEndpointingPolicy.ConfirmationNoSpeechTimeout);
-                    return;
-                }
-
-                // Case C: Non-deterministic conversational / complex query with low confidence (< 0.60)
-                if (!isDeterministic && asrConfidence < 0.60 && string.IsNullOrEmpty(_buddyBrain.PendingAction))
-                {
-                    BuddyDiagnostics.Log("MainWindow", $"Uncertain conversational speech ({asrConfidence:F2}): \"{text}\". Triggering clarification step.");
-                    string prompt = $"Did you mean \"{text}\"?";
-                    VoiceSlot.SetState(AssistantVisualState.AwaitingConfirmation, prompt, "Say 'yes' to proceed, 'no' to cancel, or say your command again.");
-                    _buddyBrain.SetPendingClarification(text);
-
-                    _voiceEngine.StartListening();
-                    _audioCaptureService.SetRoute(AudioRoute.SpeechRecognition);
-                    _speechStopwatch.Restart();
-                    StartSessionTimeout(noSpeechTimeout: VoiceEndpointingPolicy.ConfirmationNoSpeechTimeout);
-                    return;
-                }
-
-                // Case D: Deterministic unambiguous command or high-confidence intent
-                // Safe deterministic commands execute directly (<15ms) without prompting "Did you mean open chrome?".
-                // Dangerous commands retain confirmation inside BuddyBrain.
-
+                // Replace live preview with final transcript and route straight to LLM-first BuddyBrain
                 var token = sessionCts.Token;
                 _lastExecutedToolName = null;
                 _lastExecutedToolArgs = null;
+                OverflowSpeechText.Text = $"\"{effectiveText}\"";
+                OverflowResultText.Text = $"Final ({_voiceEngine.LastRecognitionEngine})";
+                VoiceSlot.SetState(AssistantVisualState.Understanding, $"\"{effectiveText}\"", $"Heard via {_voiceEngine.LastRecognitionEngine}");
                 _ = Task.Run(async () =>
                 {
                     _isBrainExecuting = true;
@@ -1710,6 +1637,12 @@ namespace DynamicIsland.App
                 if (_currentState == IslandState.VoiceCompanion && _voiceEngine.IsListening)
                 {
                     VoiceSlot.SetPartialText(text);
+                    if (!string.IsNullOrWhiteSpace(text) && text != "Hearing speech...")
+                    {
+                        OverflowSpeechText.Text = text;
+                        OverflowResultText.Text = "Listening (live)...";
+                        TranscriptOverflowPopup.IsOpen = true;
+                    }
                 }
             });
         }
@@ -1718,11 +1651,6 @@ namespace DynamicIsland.App
         {
             Dispatcher.Invoke(() =>
             {
-                if (!isListening)
-                {
-                    _postSpeechSilenceTimer?.Stop();
-                }
-
                 if (DictationService.Instance.IsActive) return;
                 if (isListening && _currentState == IslandState.VoiceCompanion)
                 {
@@ -1733,107 +1661,42 @@ namespace DynamicIsland.App
 
         private void StartSessionTimeout(TimeSpan? timeout = null, TimeSpan? noSpeechTimeout = null)
         {
-            _silenceTimer?.Stop();
-            _postSpeechSilenceTimer?.Stop();
-            _noSpeechTimer?.Stop();
-
             var interval = VoiceEndpointingPolicy.ResolveMaxSessionTimeout(timeout, DictationService.Instance.IsActive);
-            if (!DictationService.Instance.IsActive)
-            {
-                var effectiveNoSpeechTimeout = noSpeechTimeout ?? VoiceEndpointingPolicy.DefaultNoSpeechTimeout;
-                // Arm no-speech timer to detect silence early before speech starts
-                _noSpeechTimer = new DispatcherTimer { Interval = effectiveNoSpeechTimeout };
-                _noSpeechTimer.Tick += (s, e) =>
-                {
-                    _noSpeechTimer.Stop();
-                    _postSpeechSilenceTimer?.Stop();
-                    _silenceTimer?.Stop();
+            var effectiveNoSpeechTimeout = DictationService.Instance.IsActive
+                ? TimeSpan.Zero
+                : (noSpeechTimeout ?? VoiceEndpointingPolicy.DefaultNoSpeechTimeout);
+            _voiceEngine?.ConfigureSessionTimeouts(interval, effectiveNoSpeechTimeout);
+        }
 
-                    if (_currentState == IslandState.VoiceCompanion)
-                    {
-                        BuddyDiagnostics.Log("MainWindow", $"No-speech timeout ({effectiveNoSpeechTimeout.TotalSeconds:0.#}s) elapsed without detected speech. Recovering session to Ready.");
-                        _voiceEngine?.StopListening();
-                        _audioCaptureService.SetRoute(AudioRoute.None);
-                        _buddyBrain?.ClearPendingConfirmation();
-                        VoiceSlot.SetState(AssistantVisualState.RecognitionFailed, "No-speech timeout", "No speech detected. Press Ctrl+Q to try again.");
-                        ScheduleAssistantReturnToReady(TimeSpan.FromSeconds(2.0));
-                    }
-                };
-                _noSpeechTimer.Start();
-            }
-
-            _silenceTimer = new DispatcherTimer { Interval = interval };
-            _silenceTimer.Tick += (s, e) =>
+        private void OnVoiceNoSpeechTimedOut(bool isMaxDuration)
+        {
+            Dispatcher.BeginInvoke(() =>
             {
-                _noSpeechTimer?.Stop();
-                _postSpeechSilenceTimer?.Stop();
-                _silenceTimer.Stop();
+                if (_currentState != IslandState.VoiceCompanion) return;
+
                 if (DictationService.Instance.IsActive)
                 {
                     BuddyDiagnostics.Log("MainWindow", "Dictation silence timeout (60s) reached. Turning dictation off.");
                     DictationService.Instance.Stop("silence_timeout_60s");
-                    _voiceEngine?.StopListening();
                     _audioCaptureService.SetRoute(AudioRoute.None);
                     VoiceSlot.SetState(AssistantVisualState.Ready, "Dictation off (timeout)", "");
                     ScheduleAssistantReturnToReady(TimeSpan.FromSeconds(1.5));
                     return;
                 }
 
-                if (_currentState == IslandState.VoiceCompanion)
+                _audioCaptureService.SetRoute(AudioRoute.None);
+                _buddyBrain?.ClearPendingConfirmation();
+                if (isMaxDuration)
                 {
-                    BuddyDiagnostics.Log("MainWindow", $"Max recording safety cap ({interval.TotalSeconds:F0}s) reached. Recovering session to Ready.");
-                    _voiceEngine?.StopListening();
-                    _audioCaptureService.SetRoute(AudioRoute.None);
-                    _buddyBrain?.ClearPendingConfirmation();
-                    VoiceSlot.SetState(AssistantVisualState.RecognitionFailed, "Session timeout", $"Session timed out ({interval.TotalSeconds:F0}s). Press Ctrl+Q to try again.");
-                    ScheduleAssistantReturnToReady(TimeSpan.FromSeconds(2.0));
+                    BuddyDiagnostics.Log("MainWindow", "Max recording safety cap reached. Recovering session to Ready.");
+                    VoiceSlot.SetState(AssistantVisualState.RecognitionFailed, "Session timeout", "Session timed out. Press Ctrl+Q to try again.");
                 }
-            };
-            _silenceTimer.Start();
-        }
-
-        private void OnSpeechDetected()
-        {
-            Dispatcher.BeginInvoke(() =>
-            {
-                if (_noSpeechTimer != null && _noSpeechTimer.IsEnabled)
+                else
                 {
-                    _noSpeechTimer.Stop();
-                    BuddyDiagnostics.Log("MainWindow", "Voice activity detected - stopped no-speech timer.");
+                    BuddyDiagnostics.Log("MainWindow", "No-speech timeout elapsed without detected speech. Recovering session to Ready.");
+                    VoiceSlot.SetState(AssistantVisualState.RecognitionFailed, "No-speech timeout", "No speech detected. Press Ctrl+Q to try again.");
                 }
-            });
-        }
-
-        private void OnVoiceActivityDetected()
-        {
-            Dispatcher.BeginInvoke(() =>
-            {
-                if (_currentState != IslandState.VoiceCompanion || DictationService.Instance.IsActive || !_voiceEngine.IsListening)
-                    return;
-
-                _noSpeechTimer?.Stop();
-
-                if (_postSpeechSilenceTimer == null)
-                {
-                    _postSpeechSilenceTimer = new DispatcherTimer
-                    {
-                        Interval = VoiceEndpointingPolicy.DefaultSilenceAfterSpeech
-                    };
-                    _postSpeechSilenceTimer.Tick += (s, e) =>
-                    {
-                        _postSpeechSilenceTimer.Stop();
-                        if (_currentState == IslandState.VoiceCompanion && _voiceEngine.IsListening)
-                        {
-                            BuddyDiagnostics.Log("MainWindow", $"Post-speech silence endpointing ({VoiceEndpointingPolicy.DefaultSilenceAfterSpeech.TotalSeconds:F1}s) elapsed. Stopping listening.");
-                            _voiceEngine.StopListening();
-                            _audioCaptureService.SetRoute(AudioRoute.None);
-                            VoiceSlot.SetState(AssistantVisualState.Understanding, "Processing...", "Finalizing speech...");
-                        }
-                    };
-                }
-
-                _postSpeechSilenceTimer.Stop();
-                _postSpeechSilenceTimer.Start();
+                ScheduleAssistantReturnToReady(TimeSpan.FromSeconds(2.0));
             });
         }
 
@@ -1889,8 +1752,6 @@ namespace DynamicIsland.App
             Dispatcher.BeginInvoke(() =>
             {
                 if (_currentState != IslandState.VoiceCompanion) return;
-                _noSpeechTimer?.Stop();
-                _silenceTimer?.Stop();
                 _voiceEngine?.StopListening();
                 _audioCaptureService.SetRoute(AudioRoute.None);
                 _buddyBrain?.ClearPendingConfirmation();
@@ -2230,8 +2091,6 @@ namespace DynamicIsland.App
             _clockTimer?.Stop();
             _hoverDwellTimer?.Stop();
             _longHoverTimer?.Stop();
-            _silenceTimer?.Stop();
-            _postSpeechSilenceTimer?.Stop();
             _assistantCollapseTimer?.Stop();
             TranscriptOverflowPopup.IsOpen = false;
 

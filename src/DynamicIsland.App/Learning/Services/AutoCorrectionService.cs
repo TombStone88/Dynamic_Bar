@@ -53,7 +53,8 @@ namespace DynamicIsland.App.Learning.Services
         public AutoCorrectionResult Correct(
             string? transcript,
             double confidence = 1.0,
-            double minimumConfidence = DefaultMinimumConfidence)
+            double minimumConfidence = DefaultMinimumConfidence,
+            bool useCommonRules = true)
         {
             string raw = transcript ?? string.Empty;
             if (string.IsNullOrWhiteSpace(raw))
@@ -82,27 +83,30 @@ namespace DynamicIsland.App.Learning.Services
             }
 
             // 2. Apply context-guarded common transcription fixes
-            var tokens = WordRegex.Matches(working.ToLowerInvariant())
-                .Select(m => m.Value)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var rule in CommonRules)
+            if (useCommonRules)
             {
-                if (rule.RequiredContextTokens.Length > 0 &&
-                    !rule.RequiredContextTokens.Any(ctx => tokens.Contains(ctx)))
-                {
-                    continue;
-                }
+                var tokens = WordRegex.Matches(working.ToLowerInvariant())
+                    .Select(m => m.Value)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-                string pattern = $@"\b{Regex.Escape(rule.WrongPhrase)}\b";
-                if (!Regex.IsMatch(working, pattern, RegexOptions.IgnoreCase))
-                    continue;
-
-                string updated = Regex.Replace(working, pattern, rule.CorrectPhrase, RegexOptions.IgnoreCase);
-                if (!string.Equals(updated, working, StringComparison.Ordinal))
+                foreach (var rule in CommonRules)
                 {
-                    working = updated;
-                    sources.Add($"common:{rule.WrongPhrase}");
+                    if (rule.RequiredContextTokens.Length > 0 &&
+                        !rule.RequiredContextTokens.Any(ctx => tokens.Contains(ctx)))
+                    {
+                        continue;
+                    }
+
+                    string pattern = $@"\b{Regex.Escape(rule.WrongPhrase)}\b";
+                    if (!Regex.IsMatch(working, pattern, RegexOptions.IgnoreCase))
+                        continue;
+
+                    string updated = Regex.Replace(working, pattern, rule.CorrectPhrase, RegexOptions.IgnoreCase);
+                    if (!string.Equals(updated, working, StringComparison.Ordinal))
+                    {
+                        working = updated;
+                        sources.Add($"common:{rule.WrongPhrase}");
+                    }
                 }
             }
 

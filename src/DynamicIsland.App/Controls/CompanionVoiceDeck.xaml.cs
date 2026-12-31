@@ -39,6 +39,15 @@ namespace DynamicIsland.App.Controls
         private readonly Random _random = new();
         private AssistantVisualState _state = AssistantVisualState.Ready;
         private bool _wakeWordEnabled = true;
+        private string? _activeEngineTag;
+
+        public void SetEngineTag(string? engineName)
+        {
+            _activeEngineTag = string.IsNullOrWhiteSpace(engineName) ? null : engineName.Trim().ToUpperInvariant();
+        }
+
+        private string WithEngine(string header) =>
+            string.IsNullOrEmpty(_activeEngineTag) ? header : $"{header} • {_activeEngineTag}";
         private int _tickCount;
 
         public AssistantVisualState CurrentState => _state;
@@ -60,6 +69,7 @@ namespace DynamicIsland.App.Controls
             switch (state)
             {
                 case AssistantVisualState.Ready:
+                    _activeEngineTag = null;
                     StatusHeader.Text = "READY";
                     StatusHeader.Foreground = CyanBrush;
                     StatusDot.Fill = InactiveBrush;
@@ -74,6 +84,7 @@ namespace DynamicIsland.App.Controls
                     break;
 
                 case AssistantVisualState.Listening:
+                    _activeEngineTag = null;
                     StatusHeader.Text = "LISTENING...";
                     StatusHeader.Foreground = CyanBrush;
                     StatusDot.Fill = CyanBrush;
@@ -90,7 +101,7 @@ namespace DynamicIsland.App.Controls
                     break;
 
                 case AssistantVisualState.Understanding:
-                    StatusHeader.Text = "UNDERSTANDING...";
+                    StatusHeader.Text = WithEngine("UNDERSTANDING");
                     StatusHeader.Foreground = PurpleBrush;
                     StatusDot.Fill = PurpleBrush;
                     LeftEye.Fill = PurpleBrush;
@@ -105,7 +116,7 @@ namespace DynamicIsland.App.Controls
                     break;
 
                 case AssistantVisualState.Planning:
-                    StatusHeader.Text = "PLANNING...";
+                    StatusHeader.Text = WithEngine("PLANNING");
                     StatusHeader.Foreground = AmberBrush;
                     StatusDot.Fill = AmberBrush;
                     LeftEye.Fill = AmberBrush;
@@ -120,7 +131,7 @@ namespace DynamicIsland.App.Controls
                     break;
 
                 case AssistantVisualState.Executing:
-                    StatusHeader.Text = "EXECUTING...";
+                    StatusHeader.Text = WithEngine("EXECUTING");
                     StatusHeader.Foreground = AmberBrush;
                     StatusDot.Fill = AmberBrush;
                     LeftEye.Fill = AmberBrush;
@@ -135,7 +146,7 @@ namespace DynamicIsland.App.Controls
                     break;
 
                 case AssistantVisualState.Completed:
-                    StatusHeader.Text = "COMPLETED";
+                    StatusHeader.Text = WithEngine("COMPLETED");
                     StatusHeader.Foreground = EmeraldBrush;
                     StatusDot.Fill = EmeraldBrush;
                     LeftEye.Fill = EmeraldBrush;

@@ -174,11 +174,12 @@ namespace DynamicIsland.App.Intelligence.Providers
                     if (httpResponse.StatusCode == HttpStatusCode.NotFound ||
                         responseBody.Contains("not found", StringComparison.OrdinalIgnoreCase))
                     {
+                        string availableHint = await GetAvailableModelsHintAsync(ct).ConfigureAwait(false);
                         return new AssistantResponse
                         {
                             Success = false,
                             ErrorType = IntelligenceErrorType.ModelNotFound,
-                            ErrorMessage = $"Model '{_modelName}' was not found in Ollama. Run 'ollama pull {_modelName}'.",
+                            ErrorMessage = $"Model '{_modelName}' was not found in Ollama. Run 'ollama pull {_modelName}'.{availableHint}",
                             LatencyMs = sw.ElapsedMilliseconds
                         };
                     }
@@ -559,6 +560,39 @@ namespace DynamicIsland.App.Intelligence.Providers
                 return base64OrDataUri[(idx + marker.Length)..].Trim();
             }
             return base64OrDataUri.Trim();
+        }
+
+        private async Task<string> GetAvailableModelsHintAsync(CancellationToken ct)
+        {
+            try
+            {
+                using var resp = await _httpClient.GetAsync($"{_endpoint}/api/tags", ct).ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode) return string.Empty;
+
+                string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.TryGetProperty("models", out var modelsArr) &&
+                    modelsArr.ValueKind == JsonValueKind.Array)
+                {
+                    var names = new List<string>();
+                    foreach (var m in modelsArr.EnumerateArray())
+                    {
+                        string? name = m.TryGetProperty("name", out var nProp) ? nProp.GetString() : null;
+                        if (!string.IsNullOrWhiteSpace(name) &&
+                            !name.Contains("embed", StringComparison.OrdinalIgnoreCase))
+                        {
+                            names.Add(name);
+                        }
+                    }
+
+                    if (names.Count > 0)
+                    {
+                        return $" Installed chat models: {string.Join(", ", names.Take(5))}.";
+                    }
+                }
+            }
+            catch { }
+            return string.Empty;
         }
 
         private static string ExtractErrorText(string responseBody)

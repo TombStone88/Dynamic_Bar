@@ -39,6 +39,11 @@ namespace DynamicIsland.App.Services
         /// <summary>Raised when the Faster-Whisper request times out.</summary>
         public event Action? WhisperTimeoutOccurred;
 
+        /// <summary>
+        /// Raised when listening ends without speech (false = no-speech timeout, true = max recording duration).
+        /// </summary>
+        public event Action<bool>? NoSpeechTimedOut;
+
         // ── State ───────────────────────────────────────────────────────────
         private readonly object _modelLock = new();
         private readonly object _audioLock = new();
@@ -50,6 +55,8 @@ namespace DynamicIsland.App.Services
 
         private Model? _voskModel;
         private VoskRecognizer? _voskRecognizer;
+        private VoskRecognizer? _livePartialRecognizer;
+        private string _lastLivePartial = string.Empty;
         private bool _isListening;
         private bool _isTranscribing;
         private bool _hasDetectedSpeech;
@@ -60,9 +67,13 @@ namespace DynamicIsland.App.Services
         private CancellationTokenSource? _transcriptionCts;
         private long _activeSessionId;
 
+        private DateTime _listeningStartTime = DateTime.MinValue;
         private DateTime _lastSpeechTime = DateTime.MinValue;
-        private const double VoiceActivityRmsThreshold = 60.0;
-        private static readonly TimeSpan TrailingSilenceToFinalize = TimeSpan.FromMilliseconds(1800);
+        private double _noiseFloorRms = 30.0;
+        private TimeSpan _sessionNoSpeechTimeout = VoiceEndpointingPolicy.DefaultNoSpeechTimeout;
+        private TimeSpan _sessionMaxDuration = VoiceEndpointingPolicy.DefaultMaxRecordingDuration;
+        private bool _endpointTimersPaused;
+        private Timer? _endpointTimer;
 
         private int _utteranceChunkCount;
         private double _utteranceRmsSum;
@@ -71,6 +82,14 @@ namespace DynamicIsland.App.Services
 
         public bool IsListening => _isListening;
         public WhisperTranscribeResponse? LastWhisperResponse { get; set; }
+        public string LastRecognitionEngine { get; private set; } = "Whisper";
+        public double CurrentNoiseFloorRms => _noiseFloorRms;
+
+        public static double ComputeAdaptiveThreshold(double noiseFloorRms)
+        {
+            double floor = Math.Max(20.0, noiseFloorRms);
+            return Math.Clamp(Math.Max(45.0, floor * 2.2), 45.0, 450.0);
+        }
 
         public bool IsModelLoaded
         {
@@ -84,7 +103,7 @@ namespace DynamicIsland.App.Services
         }
 
         private const float SampleRate = 16_000.0f;
-        private const string ModelFolderName = "vosk-model-small-en-us";
+        private const string ModelFolderName = "vosk-model-small-en-in-0.4";
 
         public VoiceEngine(FasterWhisperClient? whisperClient = null)
         {
@@ -128,7 +147,12 @@ namespace DynamicIsland.App.Services
                 _audioAccumulator.SetLength(0);
                 _hasDetectedSpeech = false;
                 _lastSpeechTime = DateTime.MinValue;
+                _listeningStartTime = DateTime.MinValue;
                 _isTranscribing = false;
+                _endpointTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+                _livePartialRecognizer?.Dispose();
+                _livePartialRecognizer = null;
+                _lastLivePartial = string.Empty;
             }
 
             SetListeningState(false);
@@ -136,9 +160,9 @@ namespace DynamicIsland.App.Services
         }
 
         /// <summary>
-        /// Starts speech recognition session. Arms audio accumulator and ensures engine readiness.
+        /// Starts speech recognition session. Arms audio accumulator and single endpointing timer.
         /// </summary>
-        public void StartListening()
+        public void StartListening(TimeSpan? maxDuration = null, TimeSpan? noSpeechTimeout = null)
         {
             if (_disposed || _isListening) return;
 
@@ -154,16 +178,55 @@ namespace DynamicIsland.App.Services
                 _audioAccumulator.SetLength(0);
                 _hasDetectedSpeech = false;
                 _lastSpeechTime = DateTime.MinValue;
+                _listeningStartTime = DateTime.UtcNow;
                 _isTranscribing = false;
+                _endpointTimersPaused = false;
+
+                _sessionMaxDuration = maxDuration ?? VoiceEndpointingPolicy.DefaultMaxRecordingDuration;
+                _sessionNoSpeechTimeout = noSpeechTimeout ?? VoiceEndpointingPolicy.DefaultNoSpeechTimeout;
 
                 _utteranceChunkCount = 0;
                 _utteranceRmsSum = 0;
                 _utteranceMaxRms = 0;
                 _utteranceMinRms = double.MaxValue;
+                _lastLivePartial = string.Empty;
+                _livePartialRecognizer?.Dispose();
+                _livePartialRecognizer = null;
+                if (_voskModel != null && _voskModelAvailable)
+                {
+                    try { _livePartialRecognizer = new VoskRecognizer(_voskModel, SampleRate); }
+                    catch { _livePartialRecognizer = null; }
+                }
+                else if (!_isLoadingVosk)
+                {
+                    // Warm CPU Vosk model in background so future sessions get live partial words with 0 GPU overhead
+                    _ = Task.Run(() => EnsureVoskModelLoaded());
+                }
+
+                _endpointTimer ??= new Timer(OnEndpointTimerTick, null, Timeout.Infinite, Timeout.Infinite);
+                _endpointTimer.Change(150, 150);
             }
 
             SetListeningState(true);
-            BuddyDiagnostics.Log("VoiceEngine", $"Listening started (Session {_activeSessionId}, Faster-Whisper / 16kHz PCM).");
+            BuddyDiagnostics.Log("VoiceEngine", $"Listening started (Session {_activeSessionId}, NoiseFloor={_noiseFloorRms:F1}, Threshold={ComputeAdaptiveThreshold(_noiseFloorRms):F1}).");
+        }
+
+        public void ConfigureSessionTimeouts(TimeSpan? maxDuration = null, TimeSpan? noSpeechTimeout = null)
+        {
+            lock (_audioLock)
+            {
+                if (maxDuration.HasValue) _sessionMaxDuration = maxDuration.Value;
+                if (noSpeechTimeout.HasValue) _sessionNoSpeechTimeout = noSpeechTimeout.Value;
+                _endpointTimersPaused = false;
+            }
+        }
+
+        public void PauseEndpointingTimers()
+        {
+            lock (_audioLock)
+            {
+                _endpointTimersPaused = true;
+            }
         }
 
         /// <summary>
@@ -183,6 +246,7 @@ namespace DynamicIsland.App.Services
 
             lock (_audioLock)
             {
+                _endpointTimer?.Change(Timeout.Infinite, Timeout.Infinite);
                 chunkCount = _utteranceChunkCount;
                 avgRms = chunkCount > 0 ? (_utteranceRmsSum / chunkCount) : 0.0;
                 maxRms = _utteranceMaxRms;
@@ -201,6 +265,8 @@ namespace DynamicIsland.App.Services
                     // Avoid sending pure silence/noise to Whisper when no speech was detected.
                     _audioAccumulator.SetLength(0);
                 }
+                _livePartialRecognizer?.Dispose();
+                _livePartialRecognizer = null;
             }
 
             SetListeningState(false);
@@ -253,26 +319,62 @@ namespace DynamicIsland.App.Services
 
                 _audioAccumulator.Write(buffer, 0, bytesRecorded);
 
-                // Voice activity detection
-                if (rms >= VoiceActivityRmsThreshold)
+                // Continuous adaptive noise-floor tracking:
+                // Update noise floor on quiet/non-speech frames (and never let loud speech inflate it).
+                double threshold = ComputeAdaptiveThreshold(_noiseFloorRms);
+                if (rms < threshold && rms <= 250.0)
+                {
+                    _noiseFloorRms = (_noiseFloorRms * 0.85) + (rms * 0.15);
+                    threshold = ComputeAdaptiveThreshold(_noiseFloorRms);
+                }
+                else if (_utteranceMinRms < _noiseFloorRms * 0.9 && _utteranceMinRms <= 250.0)
+                {
+                    _noiseFloorRms = (_noiseFloorRms * 0.7) + (_utteranceMinRms * 0.3);
+                    threshold = ComputeAdaptiveThreshold(_noiseFloorRms);
+                }
+
+                // Voice activity detection using adaptive threshold
+                if (rms >= threshold)
                 {
                     if (!_hasDetectedSpeech)
                     {
                         PartialResult?.Invoke("Hearing speech...");
                         SpeechDetected?.Invoke();
-                        BuddyDiagnostics.Log("VoiceEngine", $"[VoiceActivity] Speech detected at chunk #{_utteranceChunkCount} (RMS={rms:F1} >= threshold {VoiceActivityRmsThreshold:F1})");
+                        BuddyDiagnostics.Log("VoiceEngine", $"[VoiceActivity] Speech detected at chunk #{_utteranceChunkCount} (RMS={rms:F1} >= adaptive {threshold:F1}, NoiseFloor={_noiseFloorRms:F1})");
                     }
                     _hasDetectedSpeech = true;
                     _lastSpeechTime = DateTime.UtcNow;
                     VoiceActivityDetected?.Invoke();
                 }
 
-                // Silence endpointing: speech occurred and user paused for >= 500ms
+                // Live CPU-only partial transcript while speaking (0 GPU VRAM, does not delay Whisper finalization)
+                if (_hasDetectedSpeech && _livePartialRecognizer != null)
+                {
+                    try
+                    {
+                        _livePartialRecognizer.AcceptWaveform(buffer, bytesRecorded);
+                        string partialJson = _livePartialRecognizer.PartialResult();
+                        using var doc = JsonDocument.Parse(partialJson);
+                        if (doc.RootElement.TryGetProperty("partial", out var pProp))
+                        {
+                            string pText = (pProp.GetString() ?? string.Empty).Trim();
+                            if (!string.IsNullOrEmpty(pText) && !string.Equals(pText, _lastLivePartial, StringComparison.Ordinal))
+                            {
+                                _lastLivePartial = pText;
+                                PartialResult?.Invoke(pText);
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                // Single endpointing: silence after speech
                 if (_hasDetectedSpeech &&
                     _lastSpeechTime != DateTime.MinValue &&
-                    (DateTime.UtcNow - _lastSpeechTime) >= TrailingSilenceToFinalize &&
+                    (DateTime.UtcNow - _lastSpeechTime) >= VoiceEndpointingPolicy.DefaultSilenceAfterSpeech &&
                     _audioAccumulator.Length >= 4800) // At least 150ms of audio
                 {
+                    _endpointTimer?.Change(Timeout.Infinite, Timeout.Infinite);
                     _isTranscribing = true;
                     _isListening = false;
                     pcmToTranscribe = _audioAccumulator.ToArray();
@@ -286,6 +388,80 @@ namespace DynamicIsland.App.Services
             {
                 SetListeningState(false);
                 _ = TranscribeAndEmitAsync(pcmToTranscribe, sessionId, ct);
+            }
+        }
+
+        private void OnEndpointTimerTick(object? state)
+        {
+            if (_disposed) return;
+
+            byte[]? pcmToTranscribe = null;
+            long sessionId = 0;
+            CancellationToken ct = CancellationToken.None;
+            bool fireNoSpeechTimeout = false;
+            bool timedOutMaxDuration = false;
+
+            lock (_audioLock)
+            {
+                if (!_isListening || _isTranscribing || _endpointTimersPaused) return;
+
+                var now = DateTime.UtcNow;
+                var elapsed = now - _listeningStartTime;
+
+                if (_hasDetectedSpeech &&
+                    _lastSpeechTime != DateTime.MinValue &&
+                    (now - _lastSpeechTime) >= VoiceEndpointingPolicy.DefaultSilenceAfterSpeech &&
+                    _audioAccumulator.Length >= 4800)
+                {
+                    _endpointTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+                    _isTranscribing = true;
+                    _isListening = false;
+                    pcmToTranscribe = _audioAccumulator.ToArray();
+                    _audioAccumulator.SetLength(0);
+                    sessionId = _activeSessionId;
+                    ct = _transcriptionCts?.Token ?? CancellationToken.None;
+                }
+                else if (_sessionMaxDuration > TimeSpan.Zero && elapsed >= _sessionMaxDuration)
+                {
+                    _endpointTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+                    _isListening = false;
+                    if (_hasDetectedSpeech && _audioAccumulator.Length >= 3200)
+                    {
+                        _isTranscribing = true;
+                        pcmToTranscribe = _audioAccumulator.ToArray();
+                        _audioAccumulator.SetLength(0);
+                        sessionId = _activeSessionId;
+                        ct = _transcriptionCts?.Token ?? CancellationToken.None;
+                    }
+                    else
+                    {
+                        _audioAccumulator.SetLength(0);
+                        fireNoSpeechTimeout = true;
+                        timedOutMaxDuration = true;
+                    }
+                }
+                else if (!_hasDetectedSpeech &&
+                         _sessionNoSpeechTimeout > TimeSpan.Zero &&
+                         elapsed >= _sessionNoSpeechTimeout)
+                {
+                    _endpointTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+                    _isListening = false;
+                    _audioAccumulator.SetLength(0);
+                    fireNoSpeechTimeout = true;
+                    timedOutMaxDuration = false;
+                }
+            }
+
+            if (pcmToTranscribe != null)
+            {
+                SetListeningState(false);
+                _ = TranscribeAndEmitAsync(pcmToTranscribe, sessionId, ct);
+            }
+            else if (fireNoSpeechTimeout)
+            {
+                SetListeningState(false);
+                NoSpeechTimedOut?.Invoke(timedOutMaxDuration);
+                ScheduleModelUnload();
             }
         }
 
@@ -317,8 +493,7 @@ namespace DynamicIsland.App.Services
                 var sw = Stopwatch.StartNew();
 
                 // 1. Primary Engine: Faster-Whisper (CUDA / CPU)
-                // If Faster-Whisper is starting (pre-warming), wait up to 12s for readiness before falling back
-                // DO NOT silently fall back to Vosk while Whisper is initializing!
+                // Align wait with FasterWhisperClient's 25s startup window — never silently fall back while starting!
                 bool whisperReady = false;
                 if (_whisperClient.State == WhisperServiceState.Ready)
                 {
@@ -326,11 +501,13 @@ namespace DynamicIsland.App.Services
                 }
                 else if (_whisperClient.State == WhisperServiceState.Starting || _whisperClient.State == WhisperServiceState.Uninitialized)
                 {
-                    BuddyDiagnostics.Log("VoiceEngine", "Faster-Whisper is warming up. Awaiting service readiness before transcribing...");
-                    whisperReady = await _whisperClient.WaitForReadyAsync(TimeSpan.FromSeconds(12), ct).ConfigureAwait(false);
+                    PartialResult?.Invoke("Whisper starting...");
+                    BuddyDiagnostics.Log("VoiceEngine", "Faster-Whisper is warming up. Awaiting service readiness (up to 25s) before transcribing...");
+                    whisperReady = await _whisperClient.WaitForReadyAsync(TimeSpan.FromSeconds(25), ct).ConfigureAwait(false);
                 }
                 else
                 {
+                    PartialResult?.Invoke("Starting Whisper...");
                     whisperReady = await _whisperClient.EnsureServiceRunningAsync(ct).ConfigureAwait(false);
                 }
 
@@ -344,32 +521,36 @@ namespace DynamicIsland.App.Services
                     if (result != null)
                     {
                         LastWhisperResponse = result;
+                        LastRecognitionEngine = "Whisper";
                         var normResult = BuddySpeechNormalizer.Normalize(result.Text, result.Confidence);
                         string text = normResult.NormalizedTranscript;
                         double confidence = normResult.Confidence;
 
                         BuddyDiagnostics.Log("VoiceEngine", $"Faster-Whisper finalized in {sw.ElapsedMilliseconds}ms: \"{text}\" (Raw: \"{result.Text}\", ASR Conf: {result.Confidence:F2}, Logprob: {result.AvgLogprob:F2}, Uncertain: {result.IsUncertain}, Clarification: {normResult.RequiresClarification})");
-                        BuddyDiagnostics.LogBrainTrace("VoiceEngine", $"[ASR] Raw='{result.Text}' Normalized='{text}' Confidence={result.Confidence:F2}");
+                        BuddyDiagnostics.LogBrainTrace("VoiceEngine", $"[ASR][Whisper] Raw='{result.Text}' Normalized='{text}' Confidence={result.Confidence:F2}");
 
                         SpeechRecognized?.Invoke(text, confidence);
                         return;
                     }
                     else
                     {
-                        BuddyDiagnostics.Log("VoiceEngine", "Faster-Whisper service returned null/error. Falling back to Vosk.");
+                        BuddyDiagnostics.Log("VoiceEngine", "Faster-Whisper service returned null/error.");
                     }
                 }
                 else
                 {
-                    BuddyDiagnostics.Log("VoiceEngine", $"Faster-Whisper unavailable (State: {_whisperClient.State}). Executing Vosk offline fallback.");
+                    BuddyDiagnostics.Log("VoiceEngine", $"Faster-Whisper unavailable (State: {_whisperClient.State}).");
                 }
 
                 if (ct.IsCancellationRequested || sessionId != _activeSessionId) return;
 
-                // 2. Fallback Engine: Vosk (offline Kaldi)
-                // Only executed when Faster-Whisper genuinely fails or errors
+                // 2. Explicit Fallback Engine: Vosk (only when Whisper genuinely failed, and surfaced to UI)
+                PartialResult?.Invoke("Whisper unavailable — trying Vosk...");
                 (string voskText, double voskConf) = TranscribeWithVoskFallback(pcmAudioBytes);
                 voskText = NormalizeTranscript(voskText);
+                LastRecognitionEngine = "Vosk";
+                BuddyDiagnostics.Log("VoiceEngine", $"Vosk fallback result: \"{voskText}\" (Conf: {voskConf:F2})");
+                BuddyDiagnostics.LogBrainTrace("VoiceEngine", $"[ASR][Vosk] Text='{voskText}' Confidence={voskConf:F2}");
 
                 if (!ct.IsCancellationRequested && sessionId == _activeSessionId)
                 {
@@ -584,7 +765,7 @@ namespace DynamicIsland.App.Services
 
             foreach (string candidate in candidates)
             {
-                if (Directory.Exists(candidate))
+                if (Directory.Exists(candidate) && Directory.Exists(Path.Combine(candidate, "am")))
                 {
                     return Path.GetFullPath(candidate);
                 }
@@ -605,6 +786,8 @@ namespace DynamicIsland.App.Services
 
             CancelActiveSession();
             _inactivityTimer.Stop();
+            _endpointTimer?.Dispose();
+            _endpointTimer = null;
 
             _whisperClient.Dispose();
             _transcriptionSemaphore.Dispose();
