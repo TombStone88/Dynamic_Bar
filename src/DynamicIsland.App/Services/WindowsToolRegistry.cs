@@ -49,7 +49,6 @@ namespace DynamicIsland.App.Services
 
         public static event Action<bool?>? MicrophoneMuteToggled;
         public static event Action<bool?>? WakeWordToggled;
-        public static event Action<bool>? SpeakerVerificationToggled;
         public static event Action<System.Windows.Rect, string>? OverlayHighlightRequested;
         public static event Action? ClearOverlayRequested;
 
@@ -535,15 +534,14 @@ namespace DynamicIsland.App.Services
                 new()
                 {
                     Name = "set_assistant_settings",
-                    Description = "Mutes/unmutes the microphone, enables/disables 'Hey Buddy' wake word, or enables/disables speaker verification.",
+                    Description = "Mutes/unmutes the microphone or enables/disables 'Hey Buddy' wake word.",
                     Parameters = new
                     {
                         type = "object",
                         properties = new Dictionary<string, object>
                         {
                             ["mute_microphone"] = new { type = "boolean", description = "True to mute mic, false to unmute." },
-                            ["wake_word_enabled"] = new { type = "boolean", description = "True to enable wake word, false to disable." },
-                            ["speaker_verification_enabled"] = new { type = "boolean", description = "True to require enrolled speaker voice, false to disable." }
+                            ["wake_word_enabled"] = new { type = "boolean", description = "True to enable wake word, false to disable." }
                         }
                     }
                 },
@@ -2719,14 +2717,6 @@ namespace DynamicIsland.App.Services
                 bool wake = wakeVal.GetBoolean();
                 WakeWordToggled?.Invoke(wake);
                 return new ToolExecutionResult(true, wake ? "Wake-word detection enabled." : "Wake-word detection disabled.");
-            }
-            if (args.TryGetProperty("speaker_verification_enabled", out var svVal))
-            {
-                bool sv = svVal.GetBoolean();
-                SettingsService.Instance.Settings.IsSpeakerVerificationEnabled = sv;
-                SettingsService.Instance.Save();
-                SpeakerVerificationToggled?.Invoke(sv);
-                return new ToolExecutionResult(true, sv ? "Speaker verification enabled." : "Speaker verification disabled.");
             }
             return new ToolExecutionResult(true, "Settings updated.");
         }

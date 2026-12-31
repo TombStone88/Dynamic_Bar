@@ -26,7 +26,6 @@ namespace DynamicIsland.App.Services
         public static string TrainingRootDirectory => Path.Combine(LearningDirectory, "Training");
         public static string ModelRegistryFilePath => Path.Combine(LearningDirectory, "model_registry.json");
         public static string AsrCorrectionsFilePath => Path.Combine(LearningDirectory, "asr_corrections.json");
-        public static string SpeakerVoiceprintFilePath => Path.Combine(LocalAppDataRoot, "speaker_voiceprint.json");
         public static string EvaluationReportsDirectory => Path.Combine(LearningDirectory, "EvalReports");
         public static string GetTrainingVersionDirectory(int version) => Path.Combine(TrainingRootDirectory, $"v{version}");
         public static string BuddyLogFilePath => Path.Combine(LogsDirectory, "buddy.log");
