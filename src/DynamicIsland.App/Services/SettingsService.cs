@@ -18,6 +18,7 @@ namespace DynamicIsland.App.Services
         public int AutoHideDelaySeconds { get; set; } = 10;
         public bool IsMicrophoneMuted { get; set; } = false;
         public bool IsWakeWordEnabled { get; set; } = true;
+        public bool IsSpeakerVerificationEnabled { get; set; } = true;
         public string WhisperModel { get; set; } = "base.en";
         public string WhisperDevice { get; set; } = "auto";
         public string WhisperEndpoint { get; set; } = "http://localhost:11435";

@@ -49,6 +49,7 @@ namespace DynamicIsland.App.Services
 
         public static event Action<bool?>? MicrophoneMuteToggled;
         public static event Action<bool?>? WakeWordToggled;
+        public static event Action<bool>? SpeakerVerificationToggled;
         public static event Action<System.Windows.Rect, string>? OverlayHighlightRequested;
         public static event Action? ClearOverlayRequested;
 
@@ -145,6 +146,8 @@ namespace DynamicIsland.App.Services
         /// </summary>
         public static Func<ToolExecutionResult?>? ActiveContextHandler { get; set; }
 
+        public static Func<string, string, ToolExecutionResult?>? SavePromptChoiceHandler { get; set; }
+
         public static IntPtr LastActiveWindowHandle { get; set; } = IntPtr.Zero;
 
         // ── Safe Intelligence Tool Allowlist & Definitions ──────────────────
@@ -234,7 +237,7 @@ namespace DynamicIsland.App.Services
                 new()
                 {
                     Name = "search_web",
-                    Description = "Searches Google or YouTube. Opens in your default browser (Edge) in a new tab by default unless new_tab=false.",
+                    Description = "Searches Google or YouTube in the current browser tab by default (or default browser Edge if none is in front). Set new_tab=true ONLY if user says 'new tab'. Never use this just to open YouTube homepage—use open_url instead.",
                     Parameters = new
                     {
                         type = "object",
@@ -254,7 +257,7 @@ namespace DynamicIsland.App.Services
                             ["new_tab"] = new
                             {
                                 type = "boolean",
-                                description = "Default true (opens in a new tab of default browser). Set false only if user explicitly asks to replace current tab."
+                                description = "Default false (current tab). Set true ONLY when user says 'in new tab'."
                             }
                         },
                         required = new[] { "query" }
@@ -532,14 +535,15 @@ namespace DynamicIsland.App.Services
                 new()
                 {
                     Name = "set_assistant_settings",
-                    Description = "Mutes/unmutes the microphone or enables/disables 'Hey Buddy' wake word.",
+                    Description = "Mutes/unmutes the microphone, enables/disables 'Hey Buddy' wake word, or enables/disables speaker verification.",
                     Parameters = new
                     {
                         type = "object",
                         properties = new Dictionary<string, object>
                         {
                             ["mute_microphone"] = new { type = "boolean", description = "True to mute mic, false to unmute." },
-                            ["wake_word_enabled"] = new { type = "boolean", description = "True to enable wake word, false to disable." }
+                            ["wake_word_enabled"] = new { type = "boolean", description = "True to enable wake word, false to disable." },
+                            ["speaker_verification_enabled"] = new { type = "boolean", description = "True to require enrolled speaker voice, false to disable." }
                         }
                     }
                 },
@@ -622,6 +626,20 @@ namespace DynamicIsland.App.Services
 
         // ── Tool Dispatcher ────────────────────────────────────────────────
 
+        private static void RefreshActiveWindowBeforeAction()
+        {
+            try
+            {
+                if (System.Windows.Application.Current == null) return;
+                IntPtr fg = UiAutomationService.ResolveTargetWindowHandle(out _);
+                if (fg != IntPtr.Zero && User32.IsWindow(fg))
+                {
+                    LastActiveWindowHandle = fg;
+                }
+            }
+            catch { }
+        }
+
         public static Task<ToolExecutionResult> ExecuteToolAsync(
             string toolName,
             JsonElement arguments,
@@ -637,6 +655,12 @@ namespace DynamicIsland.App.Services
             string rawArgs = arguments.ValueKind == JsonValueKind.Undefined ? "{}" : arguments.GetRawText();
             try
             {
+                if (toolName is "click_screen_coordinates" or "drag_screen_coordinates" or "type_text"
+                    or "press_shortcut" or "invoke_ui_element" or "set_ui_element_text" or "scroll_screen")
+                {
+                    RefreshActiveWindowBeforeAction();
+                }
+
                 var result = toolName switch
                 {
                     "open_application" => ExecuteOpenApplication(arguments),
@@ -1271,9 +1295,11 @@ namespace DynamicIsland.App.Services
         {
             string query = GetStringProperty(args, "query");
             string engine = GetStringProperty(args, "engine").ToLowerInvariant();
-            bool newTab = GetOptionalBoolProperty(args, "new_tab", true);
+            bool newTab = GetOptionalBoolProperty(args, "new_tab", false);
 
-            if (string.IsNullOrWhiteSpace(query))
+            string cleanQ = query.Trim().ToLowerInvariant();
+            if (string.IsNullOrWhiteSpace(query) ||
+                (engine == "youtube" && cleanQ is "open" or "open youtube" or "youtube" or "utube" or "you tube"))
             {
                 if (engine == "youtube")
                 {
@@ -1285,7 +1311,7 @@ namespace DynamicIsland.App.Services
                     var (ytBrowser, ytInPlace) = await LaunchUrlInActiveOrDefaultBrowserAsync("https://www.youtube.com", newTab, ct).ConfigureAwait(false);
                     return new ToolExecutionResult(true, ytInPlace
                         ? $"Navigated current {ytBrowser} tab to https://www.youtube.com."
-                        : $"Opened YouTube in {ytBrowser}. What would you like to search for?");
+                        : $"Opened YouTube in {ytBrowser}.");
                 }
                 return new ToolExecutionResult(false, "Search query is empty.");
             }
@@ -1309,6 +1335,26 @@ namespace DynamicIsland.App.Services
             {
                 var mock = UrlLaunchHandler(url);
                 if (mock != null) return mock;
+            }
+
+            // When YouTube is already open in the foreground and newTab=false, use YouTube's own search bar instead of Ctrl+L URL bar
+            if (!newTab && engine == "youtube" && IsYouTubeWindowForeground())
+            {
+                var ytSearchBox = UiAutomationService.GetForegroundElements(60, "Search")
+                    .FirstOrDefault(e =>
+                        (e.ControlType is "Edit" or "ComboBox") &&
+                        !e.Name.Contains("Address and search bar", StringComparison.OrdinalIgnoreCase) &&
+                        !e.Name.Contains("Search tabs", StringComparison.OrdinalIgnoreCase));
+
+                if (ytSearchBox != null && ytSearchBox.CenterX > 0 && ytSearchBox.CenterY > 0)
+                {
+                    await MouseAutomationService.ClickAtAsync(ytSearchBox.CenterX, ytSearchBox.CenterY, "left", "YouTube search bar", ct).ConfigureAwait(false);
+                    await Task.Delay(80, ct).ConfigureAwait(false);
+                    await MouseAutomationService.PressShortcutAsync("ctrl+a", ct).ConfigureAwait(false);
+                    await Task.Delay(40, ct).ConfigureAwait(false);
+                    await MouseAutomationService.TypeTextAsync(query.Trim(), pressEnter: true, ct).ConfigureAwait(false);
+                    return new ToolExecutionResult(true, $"Searched YouTube for \"{query}\" using YouTube's search bar.");
+                }
             }
 
             var (browserName, navigatedInPlace) = await LaunchUrlInActiveOrDefaultBrowserAsync(url, newTab, ct).ConfigureAwait(false);
@@ -1335,13 +1381,13 @@ namespace DynamicIsland.App.Services
                 if (mock != null) return mock;
             }
 
-            if (url.Contains("youtube.com", StringComparison.OrdinalIgnoreCase) &&
+            bool newTab = GetOptionalBoolProperty(args, "new_tab", true);
+            if (!newTab &&
+                url.Contains("youtube.com", StringComparison.OrdinalIgnoreCase) &&
                 TryFocusExistingYouTubeWindow(out var existingYt))
             {
                 return existingYt;
             }
-
-            bool newTab = GetOptionalBoolProperty(args, "new_tab", true);
             var (browserName, navigatedInPlace) = await LaunchUrlInActiveOrDefaultBrowserAsync(url, newTab, ct).ConfigureAwait(false);
             if (!navigatedInPlace)
             {
@@ -1350,6 +1396,20 @@ namespace DynamicIsland.App.Services
             return new ToolExecutionResult(true, navigatedInPlace
                 ? $"Navigated current {browserName} tab to {url}."
                 : $"Opened {url} in {browserName}.");
+        }
+
+        private static bool IsYouTubeWindowForeground()
+        {
+            try
+            {
+                var fg = RunningWindowFinderService.Instance.GetCurrentForegroundApp();
+                return fg != null && !string.IsNullOrWhiteSpace(fg.Title) &&
+                       fg.Title.Contains("YouTube", StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private static bool TryFocusExistingYouTubeWindow(out ToolExecutionResult result)
@@ -1660,6 +1720,24 @@ namespace DynamicIsland.App.Services
                     return new ToolExecutionResult(false, $"Could not find window for '{targetApp}'.");
 
                 case "switch":
+                    if (IsActiveWindowAlias(targetApp))
+                    {
+                        IntPtr activeHwnd = LastActiveWindowHandle != IntPtr.Zero && User32.IsWindow(LastActiveWindowHandle)
+                            ? LastActiveWindowHandle
+                            : UiAutomationService.ResolveTargetWindowHandle(out _);
+                        if (activeHwnd != IntPtr.Zero)
+                        {
+                            var activeWin = RunningWindowFinderService.Instance.GetRunningWindows()
+                                .FirstOrDefault(w => w.Handle == activeHwnd);
+                            if (activeWin != null)
+                            {
+                                RunningWindowFinderService.Instance.SwitchToWindow(activeWin);
+                                return new ToolExecutionResult(true, $"Focused {activeWin.AppDisplayName ?? activeWin.ProcessName}.");
+                            }
+                            User32.SetForegroundWindow(activeHwnd);
+                            return new ToolExecutionResult(true, "Focused active window.");
+                        }
+                    }
                     if (!string.IsNullOrEmpty(targetApp))
                     {
                         var lookup = RunningWindowFinderService.Instance.FindMatchingWindows(targetApp);
@@ -1728,7 +1806,21 @@ namespace DynamicIsland.App.Services
                         if (IsProtectedWindowProcess(exactWin.ProcessName, exactWin.ProcessId))
                             return new ToolExecutionResult(false, $"Cannot close system process {exactWin.ProcessName}.");
 
-                        var closeRes = await RunningWindowFinderService.Instance.CloseWindowGracefullyAsync(exactWin).ConfigureAwait(false);
+                        var closeRes = await RunningWindowFinderService.Instance.CloseWindowWithSaveCheckAsync(exactWin).ConfigureAwait(false);
+                        if (closeRes.SavePromptDetected)
+                        {
+                            return new ToolExecutionResult(
+                                Success: true,
+                                ResultMessage: "Save, don't save, or cancel?",
+                                RequiresConfirmation: true,
+                                PendingAction: "save_prompt_choice",
+                                PendingTarget: JsonSerializer.Serialize(new
+                                {
+                                    window_handle = exactWin.Handle.ToInt64(),
+                                    process_id = exactWin.ProcessId,
+                                    app_name = exactWin.AppDisplayName ?? exactWin.ProcessName
+                                }));
+                        }
                         return new ToolExecutionResult(closeRes.Success, closeRes.Message);
                     }
 
@@ -1751,7 +1843,21 @@ namespace DynamicIsland.App.Services
                         if (IsProtectedWindowProcess(closeLookup.MatchedWindow.ProcessName, closeLookup.MatchedWindow.ProcessId))
                             return new ToolExecutionResult(false, $"Cannot close system process {closeLookup.MatchedWindow.ProcessName}.");
 
-                        var singleRes = await RunningWindowFinderService.Instance.CloseWindowGracefullyAsync(closeLookup.MatchedWindow).ConfigureAwait(false);
+                        var singleRes = await RunningWindowFinderService.Instance.CloseWindowWithSaveCheckAsync(closeLookup.MatchedWindow).ConfigureAwait(false);
+                        if (singleRes.SavePromptDetected)
+                        {
+                            return new ToolExecutionResult(
+                                Success: true,
+                                ResultMessage: "Save, don't save, or cancel?",
+                                RequiresConfirmation: true,
+                                PendingAction: "save_prompt_choice",
+                                PendingTarget: JsonSerializer.Serialize(new
+                                {
+                                    window_handle = closeLookup.MatchedWindow.Handle.ToInt64(),
+                                    process_id = closeLookup.MatchedWindow.ProcessId,
+                                    app_name = closeLookup.MatchedWindow.AppDisplayName ?? closeLookup.MatchedWindow.ProcessName
+                                }));
+                        }
                         return new ToolExecutionResult(singleRes.Success, singleRes.Message);
                     }
 
@@ -1777,6 +1883,81 @@ namespace DynamicIsland.App.Services
                    string.Equals(processName, "explorer", StringComparison.OrdinalIgnoreCase) ||
                    string.Equals(processName, "DynamicIsland", StringComparison.OrdinalIgnoreCase) ||
                    string.Equals(processName, Process.GetCurrentProcess().ProcessName, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static async Task<ToolExecutionResult> ExecuteSavePromptChoiceAsync(
+            string pendingTargetJson,
+            string choice,
+            CancellationToken ct = default)
+        {
+            if (SavePromptChoiceHandler != null)
+            {
+                var mock = SavePromptChoiceHandler(pendingTargetJson, choice);
+                if (mock != null) return mock;
+            }
+
+            try
+            {
+                using var doc = JsonDocument.Parse(pendingTargetJson);
+                long hwndVal = doc.RootElement.TryGetProperty("window_handle", out var hProp) ? hProp.GetInt64() : 0;
+                uint pid = doc.RootElement.TryGetProperty("process_id", out var pProp) ? pProp.GetUInt32() : 0;
+                string appName = doc.RootElement.TryGetProperty("app_name", out var aProp) ? (aProp.GetString() ?? "App") : "App";
+
+                IntPtr hwnd = new IntPtr(hwndVal);
+                if (hwnd == IntPtr.Zero || !User32.IsWindow(hwnd))
+                    return new ToolExecutionResult(true, $"{appName} is already closed.");
+
+                User32.SetForegroundWindow(hwnd);
+                await Task.Delay(120, ct).ConfigureAwait(false);
+
+                string normChoice = (choice ?? string.Empty).Trim().ToLowerInvariant();
+                string[] candidateNames = normChoice switch
+                {
+                    "save" => new[] { "Save" },
+                    "dont_save" => new[] { "Don't save", "Don't Save", "Dont save", "Do not save", "No" },
+                    "cancel" => new[] { "Cancel" },
+                    _ => Array.Empty<string>()
+                };
+
+                if (candidateNames.Length == 0)
+                    return new ToolExecutionResult(false, "Please say Save, don't save, or cancel.");
+
+                UiActionResult? clickRes = null;
+                foreach (var btnName in candidateNames)
+                {
+                    clickRes = await UiAutomationService.InvokeElementAsync(null, btnName, "Button", ct).ConfigureAwait(false);
+                    if (clickRes.Success) break;
+                }
+
+                if (clickRes == null || !clickRes.Success)
+                {
+                    return new ToolExecutionResult(false, $"Could not find the '{normChoice}' button on {appName}'s save prompt.");
+                }
+
+                for (int i = 0; i < 12; i++)
+                {
+                    await Task.Delay(100, ct).ConfigureAwait(false);
+                    if (!User32.IsWindow(hwnd))
+                    {
+                        return new ToolExecutionResult(true, normChoice == "save" ? $"Saved and closed {appName}." : $"Closed {appName} without saving.");
+                    }
+                    if (normChoice == "cancel" && !RunningWindowFinderService.HasSavePromptDialog(pid, hwnd))
+                    {
+                        return new ToolExecutionResult(true, $"Cancelled closing {appName}.");
+                    }
+                }
+
+                if (normChoice == "save" && !RunningWindowFinderService.HasSavePromptDialog(pid, hwnd))
+                {
+                    return new ToolExecutionResult(true, $"{appName} opened a Save As dialog — please choose a file name.");
+                }
+
+                return new ToolExecutionResult(false, $"{appName} is still open after clicking '{normChoice}'.");
+            }
+            catch (Exception ex)
+            {
+                return new ToolExecutionResult(false, $"Failed to handle save prompt: {ex.Message}");
+            }
         }
 
         public static async Task<ToolExecutionResult> ExecuteConfirmedCloseAsync(string targetApp)
@@ -2538,6 +2719,14 @@ namespace DynamicIsland.App.Services
                 bool wake = wakeVal.GetBoolean();
                 WakeWordToggled?.Invoke(wake);
                 return new ToolExecutionResult(true, wake ? "Wake-word detection enabled." : "Wake-word detection disabled.");
+            }
+            if (args.TryGetProperty("speaker_verification_enabled", out var svVal))
+            {
+                bool sv = svVal.GetBoolean();
+                SettingsService.Instance.Settings.IsSpeakerVerificationEnabled = sv;
+                SettingsService.Instance.Save();
+                SpeakerVerificationToggled?.Invoke(sv);
+                return new ToolExecutionResult(true, sv ? "Speaker verification enabled." : "Speaker verification disabled.");
             }
             return new ToolExecutionResult(true, "Settings updated.");
         }

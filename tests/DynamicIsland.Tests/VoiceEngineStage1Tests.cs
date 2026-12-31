@@ -24,9 +24,9 @@ namespace DynamicIsland.Tests
         [Fact]
         public void ComputeAdaptiveThreshold_ScalesWithNoiseFloorAndClamps()
         {
-            Assert.Equal(45.0, VoiceEngine.ComputeAdaptiveThreshold(10.0));
-            Assert.Equal(45.0, VoiceEngine.ComputeAdaptiveThreshold(20.0));
-            Assert.Equal(220.0, VoiceEngine.ComputeAdaptiveThreshold(100.0), precision: 1);
+            Assert.Equal(15.0, VoiceEngine.ComputeAdaptiveThreshold(3.0));
+            Assert.Equal(50.0, VoiceEngine.ComputeAdaptiveThreshold(20.0), precision: 1);
+            Assert.Equal(250.0, VoiceEngine.ComputeAdaptiveThreshold(100.0), precision: 1);
             Assert.Equal(450.0, VoiceEngine.ComputeAdaptiveThreshold(300.0));
         }
 

@@ -211,6 +211,8 @@ namespace DynamicIsland.App
                 _voiceEngine.ListeningStateChanged += OnListeningStateChanged;
                 _voiceEngine.NoSpeechTimedOut += OnVoiceNoSpeechTimedOut;
                 _voiceEngine.WhisperTimeoutOccurred += OnWhisperTimeoutOccurred;
+                _voiceEngine.SpeakerRejected += OnSpeakerRejected;
+                _voiceEngine.EnrollmentProgress += OnEnrollmentProgress;
 
                 // Pre-warm Faster-Whisper sidecar asynchronously
                 _ = Task.Run(async () =>
@@ -1422,6 +1424,26 @@ namespace DynamicIsland.App
                     return;
                 }
 
+                string cleanExitCheck = (text ?? string.Empty).Trim().TrimEnd('.', '!', '?', ',').Trim().ToLowerInvariant();
+                if (cleanExitCheck is "enroll my voice" or "re-enroll my voice" or "reenroll my voice")
+                {
+                    SpeakerVerificationService.Instance.BeginEnrollment();
+                    VoiceSlot.SetState(AssistantVisualState.Listening, "Voice Enrolment (0/2)", "Speak a short sentence normally...");
+                    _voiceEngine.StartListening();
+                    _audioCaptureService.SetRoute(AudioRoute.SpeechRecognition);
+                    _speechStopwatch.Restart();
+                    StartSessionTimeout();
+                    return;
+                }
+
+                if (cleanExitCheck is "clear my voiceprint" or "delete my voiceprint" or "reset my voiceprint")
+                {
+                    SpeakerVerificationService.Instance.ClearEnrollment();
+                    VoiceSlot.SetState(AssistantVisualState.Completed, "Voiceprint cleared", "All voices accepted until you re-enroll.");
+                    ScheduleAssistantReturnToReady(TimeSpan.FromSeconds(2.0));
+                    return;
+                }
+
                 // Explicit continuous-session exit phrases (checked before Case A/B/C and BuddyBrain)
                 static string NormalizeExitPhrase(string? value) =>
                     (value ?? string.Empty).Trim().TrimEnd('.', '!', '?', ',').Trim().ToLowerInvariant();
@@ -1745,6 +1767,39 @@ namespace DynamicIsland.App
             TranscriptOverflowPopup.IsOpen =
                 OverflowSpeechText.Visibility == Visibility.Visible ||
                 OverflowResultText.Visibility == Visibility.Visible;
+        }
+
+        private void OnSpeakerRejected(double similarity)
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_currentState != IslandState.VoiceCompanion) return;
+                VoiceSlot.SetState(AssistantVisualState.RecognitionFailed, "Voice not recognized", $"Ignored non-owner speaker (score {similarity:F2}).");
+                ScheduleAssistantReturnToReady(TimeSpan.FromSeconds(1.5));
+            });
+        }
+
+        private void OnEnrollmentProgress(int currentCount, int requiredCount, bool completed)
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_currentState != IslandState.VoiceCompanion) return;
+
+                if (completed)
+                {
+                    _audioCaptureService.SetRoute(AudioRoute.None);
+                    VoiceSlot.SetState(AssistantVisualState.Completed, "Voice enrolled!", "Only your voice will be accepted.");
+                    ScheduleAssistantReturnToReady(TimeSpan.FromSeconds(2.5));
+                }
+                else
+                {
+                    VoiceSlot.SetState(AssistantVisualState.Listening, $"Voice sample {currentCount}/{requiredCount} saved", "Speak one more short sentence...");
+                    _voiceEngine.StartListening();
+                    _audioCaptureService.SetRoute(AudioRoute.SpeechRecognition);
+                    _speechStopwatch.Restart();
+                    StartSessionTimeout();
+                }
+            });
         }
 
         private void OnWhisperTimeoutOccurred()

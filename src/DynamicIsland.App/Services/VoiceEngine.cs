@@ -44,6 +44,12 @@ namespace DynamicIsland.App.Services
         /// </summary>
         public event Action<bool>? NoSpeechTimedOut;
 
+        /// <summary>Raised when CPU speaker verification rejects a non-owner voice.</summary>
+        public event Action<double>? SpeakerRejected;
+
+        /// <summary>Raised during voice enrolment (currentCount, requiredCount, completed).</summary>
+        public event Action<int, int, bool>? EnrollmentProgress;
+
         // ── State ───────────────────────────────────────────────────────────
         private readonly object _modelLock = new();
         private readonly object _audioLock = new();
@@ -87,8 +93,8 @@ namespace DynamicIsland.App.Services
 
         public static double ComputeAdaptiveThreshold(double noiseFloorRms)
         {
-            double floor = Math.Max(20.0, noiseFloorRms);
-            return Math.Clamp(Math.Max(45.0, floor * 2.2), 45.0, 450.0);
+            double floor = Math.Max(4.0, noiseFloorRms);
+            return Math.Clamp(Math.Max(15.0, floor * 2.5), 15.0, 450.0);
         }
 
         public bool IsModelLoaded
@@ -489,6 +495,34 @@ namespace DynamicIsland.App.Services
                 int chunks = _utteranceChunkCount;
                 double avgRms = chunks > 0 ? (_utteranceRmsSum / chunks) : 0.0;
                 BuddyDiagnostics.Log("VoiceEngine", $"[UtteranceAudio] Transcribing session {sessionId}: {chunks} chunks, Avg RMS={avgRms:F1}, Max RMS={_utteranceMaxRms:F1}, SpeechDetected={_hasDetectedSpeech}");
+
+                // 0. CPU-only Speaker Enrolment / Verification
+                var sv = SpeakerVerificationService.Instance;
+                if (sv.IsEnrolling)
+                {
+                    var (added, completed, currentCount, requiredCount) = sv.AddEnrollmentSample(pcmAudioBytes);
+                    if (added)
+                    {
+                        BuddyDiagnostics.Log("VoiceEngine", $"[SpeakerVerify] Enrolled sample {currentCount}/{requiredCount} (completed={completed}).");
+                        EnrollmentProgress?.Invoke(currentCount, requiredCount, completed);
+                    }
+                    else
+                    {
+                        EnrollmentProgress?.Invoke(currentCount, requiredCount, false);
+                    }
+                    return;
+                }
+
+                if (SettingsService.Instance.Settings.IsSpeakerVerificationEnabled && sv.IsEnrolled)
+                {
+                    var verify = sv.Verify(pcmAudioBytes, verificationEnabled: true);
+                    if (!verify.IsAccepted)
+                    {
+                        BuddyDiagnostics.Log("VoiceEngine", $"[SpeakerVerify] Rejected non-owner speaker (Similarity={verify.Similarity:F3}, Reason={verify.Reason}).");
+                        SpeakerRejected?.Invoke(verify.Similarity);
+                        return;
+                    }
+                }
 
                 var sw = Stopwatch.StartNew();
 

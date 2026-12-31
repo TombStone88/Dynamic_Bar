@@ -1,8 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
+using DynamicIsland.App.Intelligence;
 using DynamicIsland.App.Services;
 using Xunit;
 
@@ -131,6 +134,136 @@ namespace DynamicIsland.Tests
         public void AutoAttachScreenOnIntelligenceTurn_DefaultsToFalse()
         {
             Assert.False(BuddyBrain.AutoAttachScreenOnIntelligenceTurn);
+        }
+
+        [Fact]
+        public async Task SavePromptChoice_WaitForUserAnswer_NeverChoosesAutomatically()
+        {
+            var prevHandler = WindowsToolRegistry.SavePromptChoiceHandler;
+            string? capturedChoice = null;
+            try
+            {
+                WindowsToolRegistry.SavePromptChoiceHandler = (targetJson, choice) =>
+                {
+                    capturedChoice = choice;
+                    return new ToolExecutionResult(true, $"Closed Notepad without saving.");
+                };
+
+                var brain = new BuddyBrain();
+                brain.SetPendingConfirmationForTesting("save_prompt_choice", "{\"window_handle\":123,\"process_id\":456,\"app_name\":\"Notepad\"}", DateTime.UtcNow);
+
+                BrainProgress? last = null;
+                await brain.ProcessSpeechAsync("something unrelated", p => last = p);
+                Assert.Null(capturedChoice);
+                Assert.Equal(BrainState.AwaitingConfirmation, last?.State);
+                Assert.Contains("Save, don't save, or cancel?", last?.DisplayText ?? "");
+
+                await brain.ProcessSpeechAsync("don't save", p => last = p);
+                Assert.Equal("dont_save", capturedChoice);
+                Assert.Contains("without saving", last?.ResultText ?? "");
+            }
+            finally
+            {
+                WindowsToolRegistry.SavePromptChoiceHandler = prevHandler;
+            }
+        }
+
+        [Fact]
+        public async Task BuddyBrain_NeverRepeatsFailedOrSucceededActionUnchanged()
+        {
+            int execCount = 0;
+            var prevUrlHandler = WindowsToolRegistry.UrlLaunchHandler;
+            try
+            {
+                WindowsToolRegistry.UrlLaunchHandler = url =>
+                {
+                    execCount++;
+                    return new ToolExecutionResult(false, $"Failed to open '{url}'.");
+                };
+
+                var provider = new RepeatAttemptProvider("open_url", "{\"url\":\"https://example.com\"}");
+                var brain = new BuddyBrain(provider);
+                BrainProgress? last = null;
+                await brain.ProcessSpeechAsync("open example.com", p => last = p);
+
+                Assert.Equal(1, execCount);
+                Assert.Contains("stopped", last?.ResultText ?? "", StringComparison.OrdinalIgnoreCase);
+            }
+            finally
+            {
+                WindowsToolRegistry.UrlLaunchHandler = prevUrlHandler;
+            }
+        }
+
+        [Fact]
+        public async Task YouTubeOpen_And_SearchWeb_UseCorrectUrls()
+        {
+            string? lastUrl = null;
+            var prevUrlHandler = WindowsToolRegistry.UrlLaunchHandler;
+            try
+            {
+                WindowsToolRegistry.UrlLaunchHandler = url =>
+                {
+                    lastUrl = url;
+                    return new ToolExecutionResult(true, $"Launched {url}");
+                };
+
+                using var ytOpenDoc = JsonDocument.Parse("{\"query\":\"open\",\"engine\":\"youtube\",\"new_tab\":true}");
+                var ytRes = await WindowsToolRegistry.ExecuteToolAsync("search_web", ytOpenDoc.RootElement);
+                Assert.True(ytRes.Success);
+                Assert.Equal("https://www.youtube.com", lastUrl);
+
+                using var ytUtubeDoc = JsonDocument.Parse("{\"query\":\"utube\",\"engine\":\"youtube\",\"new_tab\":true}");
+                var utubeRes = await WindowsToolRegistry.ExecuteToolAsync("search_web", ytUtubeDoc.RootElement);
+                Assert.True(utubeRes.Success);
+                Assert.Equal("https://www.youtube.com", lastUrl);
+            }
+            finally
+            {
+                WindowsToolRegistry.UrlLaunchHandler = prevUrlHandler;
+            }
+        }
+
+        private sealed class RepeatAttemptProvider : IIntelligenceProvider
+        {
+            private readonly string _toolName;
+            private readonly string _argsJson;
+            private int _turn;
+
+            public RepeatAttemptProvider(string toolName, string argsJson)
+            {
+                _toolName = toolName;
+                _argsJson = argsJson;
+            }
+
+            public string ProviderName => "RepeatMock";
+            public string ModelName => "mock";
+
+            public Task<AssistantResponse> ChatAsync(AssistantRequest request, CancellationToken ct = default)
+            {
+                _turn++;
+                if (_turn <= 2)
+                {
+                    using var doc = JsonDocument.Parse(_argsJson);
+                    return Task.FromResult(new AssistantResponse
+                    {
+                        Success = true,
+                        ToolCalls = new List<AssistantToolCall>
+                        {
+                            new() { Id = $"tc_{_turn}", Name = _toolName, Arguments = doc.RootElement.Clone() }
+                        }
+                    });
+                }
+
+                return Task.FromResult(new AssistantResponse
+                {
+                    Success = true,
+                    Content = "Stopped repeating."
+                });
+            }
+
+            public Task<IntelligenceHealthResult> CheckHealthAsync(CancellationToken ct = default)
+                => Task.FromResult(new IntelligenceHealthResult { IsReachable = true });
         }
     }
 }

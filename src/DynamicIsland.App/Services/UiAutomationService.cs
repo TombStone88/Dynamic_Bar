@@ -178,6 +178,8 @@ namespace DynamicIsland.App.Services
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.CheckBox),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem),
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
@@ -222,10 +224,14 @@ namespace DynamicIsland.App.Services
                         }
                     }
 
-                    // If we still have capacity, scan browser chrome for interactive controls (skipping Panes)
-                    if ((prioritizedInputs.Count + otherControls.Count) < cap)
+                    // Only scan browser chrome if webpage Document had fewer than half the cap
+                    if ((prioritizedInputs.Count + otherControls.Count) < cap / 2)
                     {
-                        ScanScope(root, interactiveCondition, cap, filter, prioritizedInputs, otherControls, skipNonInteractivePanes: true);
+                        var chromeInputs = new List<UiElementInfo>();
+                        var chromeOthers = new List<UiElementInfo>();
+                        ScanScope(root, interactiveCondition, cap - (prioritizedInputs.Count + otherControls.Count), filter, chromeInputs, chromeOthers, skipNonInteractivePanes: true);
+                        otherControls.AddRange(chromeInputs);
+                        otherControls.AddRange(chromeOthers);
                     }
 
                     // Only fall back to Panes/Images/Custom if no interactive controls were found at all

@@ -509,11 +509,19 @@ namespace DynamicIsland.App.Services
         /// Returns (true, "Closed") only if the window is gone; otherwise ("<app> is asking to save").
         /// Never kills the process and never closes protected processes or Buddy itself.
         /// </summary>
+        public static Func<uint, IntPtr, bool>? SavePromptDetectorHandler { get; set; }
+
         public async System.Threading.Tasks.Task<(bool Success, string Message)> CloseWindowGracefullyAsync(RunningWindowInfo window)
+        {
+            var res = await CloseWindowWithSaveCheckAsync(window).ConfigureAwait(false);
+            return (res.Success, res.Message);
+        }
+
+        public async System.Threading.Tasks.Task<(bool Success, string Message, bool SavePromptDetected)> CloseWindowWithSaveCheckAsync(RunningWindowInfo window)
         {
             if (window == null || window.Handle == IntPtr.Zero)
             {
-                return (false, "Invalid window target.");
+                return (false, "Invalid window target.", false);
             }
 
             string appName = window.AppDisplayName ?? window.ProcessName;
@@ -526,37 +534,44 @@ namespace DynamicIsland.App.Services
                 ProtectedProcesses.Contains(window.ProcessName))
             {
                 BuddyDiagnostics.Log("RunningWindowFinder", $"Blocked attempt to close protected process: '{window.ProcessName}'");
-                return (false, $"Cannot close system process {window.ProcessName}.");
+                return (false, $"Cannot close system process {window.ProcessName}.", false);
             }
 
             if (MockCloseWindowHandler != null)
             {
                 bool ok = MockCloseWindowHandler(window);
-                return (ok, ok ? "Closed" : $"{appName} is asking to save");
+                return (ok, ok ? "Closed" : $"{appName} is asking to save", !ok);
             }
 
             try
             {
-                // 1. Send WM_CLOSE as now
+                // 1. Send WM_CLOSE once
                 BuddyDiagnostics.Log("RunningWindowFinder", $"Sending WM_CLOSE to HWND {window.Handle} (PID: {window.ProcessId}, {appName})");
                 User32.PostMessage(window.Handle, User32.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
 
-                // Check in background task using await Task.Delay (poll every 100ms up to ~1.5s)
                 const int initialWaitMs = 1500;
                 const int pollIntervalMs = 100;
                 int elapsed = 0;
+                bool savePromptOpen = false;
+
                 while (elapsed < initialWaitMs)
                 {
                     if (!User32.IsWindow(window.Handle))
                     {
                         break;
                     }
+                    if (HasSavePromptDialog(window.ProcessId, window.Handle))
+                    {
+                        savePromptOpen = true;
+                        BuddyDiagnostics.Log("RunningWindowFinder", $"Save prompt detected for {appName} (PID {window.ProcessId}); halting further close messages.");
+                        break;
+                    }
                     await DelayAsync(pollIntervalMs).ConfigureAwait(false);
                     elapsed += pollIntervalMs;
                 }
 
-                // If the window is still present after about 1.5 seconds, try WM_SYSCOMMAND with SC_CLOSE, then CloseMainWindow()
-                if (User32.IsWindow(window.Handle))
+                // Do NOT send SC_CLOSE or CloseMainWindow while a save prompt is open!
+                if (!savePromptOpen && User32.IsWindow(window.Handle))
                 {
                     BuddyDiagnostics.Log("RunningWindowFinder", $"Window {window.Handle} still open after 1.5s; attempting WM_SYSCOMMAND/SC_CLOSE and CloseMainWindow()");
                     User32.PostMessage(window.Handle, User32.WM_SYSCOMMAND, (IntPtr)User32.SC_CLOSE, IntPtr.Zero);
@@ -578,29 +593,67 @@ namespace DynamicIsland.App.Services
                         {
                             break;
                         }
+                        if (HasSavePromptDialog(window.ProcessId, window.Handle))
+                        {
+                            savePromptOpen = true;
+                            break;
+                        }
                         await DelayAsync(pollIntervalMs).ConfigureAwait(false);
                         secondWaitElapsed += pollIntervalMs;
                     }
                 }
 
-                // 3. Say "Closed" only if the window is actually gone. If it is still open, say "<app> is asking to save".
                 bool isGone = !User32.IsWindow(window.Handle);
-                BuddyDiagnostics.Log("RunningWindowFinder", $"Close outcome for {appName} (HWND {window.Handle}): isGone={isGone}");
+                BuddyDiagnostics.Log("RunningWindowFinder", $"Close outcome for {appName} (HWND {window.Handle}): isGone={isGone}, savePromptOpen={savePromptOpen}");
 
                 if (isGone)
                 {
-                    return (true, "Closed");
+                    return (true, "Closed", false);
                 }
-                else
+                if (savePromptOpen)
                 {
-                    return (false, $"{appName} is asking to save");
+                    return (false, $"{appName} is asking to save", true);
                 }
+                return (false, $"{appName} is asking to save", false);
             }
             catch (Exception ex)
             {
-                BuddyDiagnostics.Log("RunningWindowFinder", $"Exception in CloseWindowGracefullyAsync for {appName}: {ex.Message}");
-                return (false, $"{appName} is asking to save");
+                BuddyDiagnostics.Log("RunningWindowFinder", $"Exception in CloseWindowWithSaveCheckAsync for {appName}: {ex.Message}");
+                return (false, $"{appName} is asking to save", false);
             }
+        }
+
+        public static bool HasSavePromptDialog(uint processId, IntPtr mainHwnd)
+        {
+            if (SavePromptDetectorHandler != null)
+            {
+                return SavePromptDetectorHandler(processId, mainHwnd);
+            }
+
+            try
+            {
+                if (mainHwnd == IntPtr.Zero || !User32.IsWindow(mainHwnd)) return false;
+                var root = System.Windows.Automation.AutomationElement.FromHandle(mainHwnd);
+                if (root == null) return false;
+
+                var buttons = root.FindAll(
+                    System.Windows.Automation.TreeScope.Descendants,
+                    new System.Windows.Automation.PropertyCondition(
+                        System.Windows.Automation.AutomationElement.ControlTypeProperty,
+                        System.Windows.Automation.ControlType.Button));
+
+                bool hasSave = false;
+                bool hasDontSaveOrNo = false;
+                foreach (System.Windows.Automation.AutomationElement btn in buttons)
+                {
+                    string name = (btn.Current.Name ?? string.Empty).Trim().ToLowerInvariant();
+                    if (name is "save") hasSave = true;
+                    if (name is "don't save" or "dont save" or "do not save" or "no") hasDontSaveOrNo = true;
+                    if (hasSave && hasDontSaveOrNo) return true;
+                }
+            }
+            catch { }
+            return false;
         }
 
         /// <summary>
