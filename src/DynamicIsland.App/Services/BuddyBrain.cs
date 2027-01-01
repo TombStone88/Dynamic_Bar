@@ -81,7 +81,7 @@ namespace DynamicIsland.App.Services
         {
             var settings = SettingsService.Instance.Settings;
             _intelligenceProvider = intelligenceProvider ?? new OllamaProvider(settings.OllamaEndpoint, settings.OllamaModel);
-            _maxToolIterations = Math.Clamp(maxToolIterations ?? settings.MaxToolIterations, 1, 50);
+            _maxToolIterations = Math.Clamp(maxToolIterations ?? settings.MaxToolIterations, 1, 8);
             _profileService = profileService ?? UserProfileService.Instance;
             _memoryService = memoryService ?? LongTermMemoryService.Instance;
             _feedbackService = feedbackService ?? FeedbackLearningService.Instance;
@@ -530,6 +530,63 @@ namespace DynamicIsland.App.Services
             catch { }
 
             BuddyDiagnostics.LogBrainTrace("BuddyBrain", $"[ASR] Pre-routing transcript: raw='{userSpeech}', effective='{effectiveSpeech}'");
+
+            // 3. Familiar-Command Fast Path (learned from past successful commands, strict similarity >= 0.90)
+            if (_feedbackService.TryFindFamiliarSuccessfulCommand(userSpeech, out string famTool, out string famArgsJson, out double famSim))
+            {
+                BuddyDiagnostics.Log("BuddyBrain", $"Familiar fast-path matched tool='{famTool}' (Sim={famSim:F2})");
+                reportProgress(new BrainProgress
+                {
+                    State = BrainState.Executing,
+                    StatusHeader = "EXECUTING",
+                    DisplayText = $"\"{userSpeech}\"",
+                    ResultText = $"Executing {FormatToolName(famTool)}..."
+                });
+
+                var toolSw = Stopwatch.StartNew();
+                using var famDoc = JsonDocument.Parse(famArgsJson);
+                var famRes = await WindowsToolRegistry.ExecuteToolAsync(famTool, famDoc.RootElement, bypassConfirmation: false, ct).ConfigureAwait(false);
+                toolSw.Stop();
+
+                ToolExecuted?.Invoke(famTool, famArgsJson, famRes);
+                try
+                {
+                    _feedbackService.RecordInteraction(userSpeech, effectiveSpeech, famTool, famArgsJson, famRes.ResultMessage, famRes.Success);
+                }
+                catch { }
+
+                overallSw.Stop();
+                string timingMsg = $"[Timing] Mode=FamiliarFastPath | EndOfSpeech={speechMs}ms | LLM=0ms | Action={toolSw.ElapsedMilliseconds}ms | Total={overallSw.ElapsedMilliseconds}ms | Sim={famSim:F2}";
+                BuddyDiagnostics.Log("BuddyBrain", timingMsg);
+                BuddyDiagnostics.LogBrainTrace("BuddyBrain", timingMsg);
+
+                if (famRes.RequiresConfirmation)
+                {
+                    _pendingAction = famRes.PendingAction;
+                    _pendingTarget = famRes.PendingTarget;
+                    _pendingConfirmationTime = DateTime.UtcNow;
+                    reportProgress(new BrainProgress
+                    {
+                        State = BrainState.AwaitingConfirmation,
+                        StatusHeader = "CONFIRMATION NEEDED",
+                        DisplayText = famRes.ResultMessage,
+                        ResultText = "Say 'yes' or 'confirm' to proceed, 'no' to cancel.",
+                        RequiresConfirmation = true,
+                        PendingAction = famRes.PendingAction,
+                        PendingTarget = famRes.PendingTarget
+                    });
+                    return;
+                }
+
+                reportProgress(new BrainProgress
+                {
+                    State = BrainState.Completed,
+                    StatusHeader = "COMPLETED",
+                    DisplayText = $"\"{userSpeech}\"",
+                    ResultText = famRes.ResultMessage
+                });
+                return;
+            }
             // 4. Natural-language / multi-step intelligence via IIntelligenceProvider (Ollama Qwen3.5:4B)
             await ProcessWithIntelligenceAsync(userSpeech, reportProgress, overallSw, speechMs, ct).ConfigureAwait(false);
         }
@@ -578,6 +635,8 @@ namespace DynamicIsland.App.Services
                 _memoryService);
             var crossTurnRepeatCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var failedSignatures = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            long llmTotalMs = 0;
+            long actionTotalMs = 0;
             bool anyToolSucceeded = false;
             bool anyToolFailed = false;
             bool anyToolCalled = false;
@@ -605,6 +664,7 @@ namespace DynamicIsland.App.Services
                 };
 
                 long lastStreamUiTicks = 0;
+                var llmSw = Stopwatch.StartNew();
                 var response = await _intelligenceProvider.ChatStreamingAsync(
                     request,
                     partial =>
@@ -625,6 +685,8 @@ namespace DynamicIsland.App.Services
                         }
                     },
                     ct).ConfigureAwait(false);
+                llmSw.Stop();
+                llmTotalMs += llmSw.ElapsedMilliseconds;
                 BuddyDiagnostics.LogBrainTrace("BuddyBrain", $"Turn {iteration}: HasToolCalls={response.HasToolCalls}, ToolCount={response.ToolCalls.Count}, Success={response.Success}, Content='{response.Content}'");
                 if (!response.Success)
                 {
@@ -778,7 +840,10 @@ namespace DynamicIsland.App.Services
                             await Task.Delay(80, ct).ConfigureAwait(false);
                         }
 
+                        var actionSw = Stopwatch.StartNew();
                         var toolResult = await WindowsToolRegistry.ExecuteToolAsync(tc.Name, tc.Arguments, ct).ConfigureAwait(false);
+                        actionSw.Stop();
+                        actionTotalMs += actionSw.ElapsedMilliseconds;
                         if (!toolResult.Success)
                         {
                             failedSignatures.Add(sig);
@@ -923,6 +988,9 @@ namespace DynamicIsland.App.Services
 
                 overallSw.Stop();
                 BuddyDiagnostics.Log("BuddyBrain", $"Intelligence completed in {overallSw.ElapsedMilliseconds}ms (Provider={_intelligenceProvider.ProviderName}, Speech={speechMs}ms, FollowUp={isFollowUpQuestion}).");
+                string llmTimingMsg = $"[Timing] Mode=LLM | EndOfSpeech={speechMs}ms | LLM={llmTotalMs}ms | Action={actionTotalMs}ms | Total={overallSw.ElapsedMilliseconds}ms";
+                BuddyDiagnostics.Log("BuddyBrain", llmTimingMsg);
+                BuddyDiagnostics.LogBrainTrace("BuddyBrain", llmTimingMsg);
                 reportProgress(new BrainProgress
                 {
                     State = isFollowUpQuestion ? BrainState.AwaitingConfirmation : BrainState.Completed,

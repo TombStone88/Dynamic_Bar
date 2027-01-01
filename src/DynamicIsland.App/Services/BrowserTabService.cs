@@ -4,8 +4,10 @@ using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
+using System.Windows.Automation;
 using DynamicIsland.App.Native;
 
 namespace DynamicIsland.App.Services
@@ -417,6 +419,209 @@ namespace DynamicIsland.App.Services
                 BuddyDiagnostics.LogDebugCsv(rawSpeech, $"error={ex.Message}", "browser_tab_error", rawSpeech, "error", null);
                 return (true, false, "Error executing browser command.", "");
             }
+        }
+
+        public static Func<IntPtr, IReadOnlyList<string>>? TabTitlesOverrideForTesting { get; set; }
+
+        public static async Task<(bool Success, string Message)> ExecuteTabActionAsync(
+            string action,
+            int? tabNumber = null,
+            string? tabQuery = null)
+        {
+            string norm = (action ?? string.Empty).Trim().ToLowerInvariant().Replace("-", "_").Replace(" ", "_");
+            if (string.IsNullOrEmpty(norm))
+                return (false, "Specify a browser tab action.");
+
+            var (hwnd, procName) = ResolveTargetBrowserWindow();
+            if (hwnd == IntPtr.Zero)
+                return (false, "No open browser window was found.");
+
+            // Check elevation before acting
+            User32.GetWindowThreadProcessId(hwnd, out uint pid);
+            if (IsProcessElevated(pid) && !IsCurrentProcessElevated())
+            {
+                return (false, $"'{procName}' is running as administrator, so Windows blocks tab control.");
+            }
+
+            // Focus target browser window if it's not already foreground
+            if (User32.GetForegroundWindow() != hwnd)
+            {
+                User32.ShowWindow(hwnd, User32.SW_RESTORE);
+                User32.SetForegroundWindow(hwnd);
+                await (DelayHandler != null ? DelayHandler() : Task.Delay(120)).ConfigureAwait(false);
+            }
+
+            string beforeTitle = GetWindowTitle(hwnd);
+            var tabItems = GetBrowserTabItems(hwnd);
+            int beforeTabCount = tabItems.Count;
+
+            if (norm == "switch_by_name")
+            {
+                if (string.IsNullOrWhiteSpace(tabQuery))
+                    return (false, "Specify the tab name to switch to.");
+
+                var matches = tabItems
+                    .Where(t => t.Name.Contains(tabQuery.Trim(), StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+
+                if (matches.Count == 0)
+                    return (false, $"No open tab matching '{tabQuery}' was found in {procName}.");
+
+                if (matches.Count > 1)
+                {
+                    string list = string.Join(", ", matches.Take(4).Select(m => $"\"{m.Name}\""));
+                    return (false, $"Multiple tabs match '{tabQuery}': {list}. Ask the user which one.");
+                }
+
+                var targetTab = matches[0];
+                bool selected = SelectTabElement(targetTab.Element);
+                await (DelayHandler != null ? DelayHandler() : Task.Delay(150)).ConfigureAwait(false);
+                string afterSwitchTitle = GetWindowTitle(hwnd);
+                if (!selected && string.Equals(beforeTitle, afterSwitchTitle, StringComparison.Ordinal))
+                    return (false, $"Could not verify switching to tab '{targetTab.Name}'.");
+
+                return (true, $"Switched to tab '{targetTab.Name}'.");
+            }
+
+            if (norm == "close_tab")
+            {
+                // Never close the browser when only 1 tab is open
+                if (beforeTabCount == 1)
+                {
+                    return (false, $"Only one tab is open in {procName}. Closing it would close the browser—ask the user if they want to close {procName}.");
+                }
+            }
+
+            ushort[]? keys = norm switch
+            {
+                "close_tab" => new ushort[] { User32.VK_CONTROL, 0x57 },                       // Ctrl+W
+                "reopen_tab" => new ushort[] { User32.VK_CONTROL, User32.VK_SHIFT, 0x54 },     // Ctrl+Shift+T
+                "new_tab" => new ushort[] { User32.VK_CONTROL, 0x54 },                         // Ctrl+T
+                "next_tab" => new ushort[] { User32.VK_CONTROL, User32.VK_TAB },               // Ctrl+Tab
+                "previous_tab" => new ushort[] { User32.VK_CONTROL, User32.VK_SHIFT, User32.VK_TAB }, // Ctrl+Shift+Tab
+                "tab_number" when tabNumber is >= 1 and <= 9 => new ushort[] { User32.VK_CONTROL, (ushort)(0x30 + tabNumber.Value) },
+                _ => null
+            };
+
+            if (keys == null)
+            {
+                return (false, norm == "tab_number"
+                    ? "Specify a tab number from 1 to 9."
+                    : $"Unsupported browser_tab action '{action}'.");
+            }
+
+            uint expectedInputs = (uint)(keys.Length * 2);
+            var (sent, _) = User32.SendKeyCombination(keys);
+            if (sent != expectedInputs)
+            {
+                return (false, $"Failed to send {norm} shortcut to {procName}.");
+            }
+
+            await (DelayHandler != null ? DelayHandler() : Task.Delay(180)).ConfigureAwait(false);
+            if (!User32.IsWindow(hwnd))
+            {
+                return (false, $"{procName} closed unexpectedly.");
+            }
+
+            string afterTitle = GetWindowTitle(hwnd);
+            int afterTabCount = GetBrowserTabItems(hwnd).Count;
+
+            bool verified = norm switch
+            {
+                "close_tab" => (beforeTabCount > 0 && afterTabCount < beforeTabCount) || !string.Equals(beforeTitle, afterTitle, StringComparison.Ordinal),
+                "reopen_tab" or "new_tab" => (beforeTabCount > 0 && afterTabCount > beforeTabCount) || !string.Equals(beforeTitle, afterTitle, StringComparison.Ordinal),
+                "next_tab" or "previous_tab" => beforeTabCount <= 1 || !string.Equals(beforeTitle, afterTitle, StringComparison.Ordinal),
+                "tab_number" => !string.IsNullOrWhiteSpace(afterTitle),
+                _ => true
+            };
+
+            if (!verified)
+            {
+                return (false, $"Sent {norm} to {procName}, but could not verify that the tab changed.");
+            }
+
+            return (true, string.IsNullOrWhiteSpace(afterTitle)
+                ? $"Completed {norm} in {procName}."
+                : $"Completed {norm} in {procName} (now '{afterTitle}').");
+        }
+
+        private static (IntPtr Handle, string ProcessName) ResolveTargetBrowserWindow()
+        {
+            uint currentPid = (uint)Environment.ProcessId;
+            IntPtr fg = User32.GetForegroundWindow();
+            if (fg != IntPtr.Zero)
+            {
+                User32.GetWindowThreadProcessId(fg, out uint fgPid);
+                if (fgPid != 0 && fgPid != currentPid)
+                {
+                    try
+                    {
+                        using var p = Process.GetProcessById((int)fgPid);
+                        if (BrowserProcesses.Contains(p.ProcessName))
+                            return (fg, p.ProcessName);
+                    }
+                    catch { }
+                }
+            }
+
+            var browserWin = RunningWindowFinderService.Instance.GetRunningWindows()
+                .FirstOrDefault(w => w.ProcessId != currentPid && BrowserProcesses.Contains(w.ProcessName));
+            return browserWin != null ? (browserWin.Handle, browserWin.ProcessName) : (IntPtr.Zero, string.Empty);
+        }
+
+        private static string GetWindowTitle(IntPtr hwnd)
+        {
+            var sb = new StringBuilder(256);
+            User32.GetWindowText(hwnd, sb, sb.Capacity);
+            return sb.ToString().Trim();
+        }
+
+        private static List<(string Name, AutomationElement? Element)> GetBrowserTabItems(IntPtr hwnd)
+        {
+            var results = new List<(string, AutomationElement?)>();
+            if (TabTitlesOverrideForTesting != null)
+            {
+                foreach (var t in TabTitlesOverrideForTesting(hwnd))
+                    results.Add((t, null));
+                return results;
+            }
+
+            try
+            {
+                var root = AutomationElement.FromHandle(hwnd);
+                if (root == null) return results;
+                var cond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem);
+                var items = root.FindAll(TreeScope.Descendants, cond);
+                int count = Math.Min(items.Count, 60);
+                for (int i = 0; i < count; i++)
+                {
+                    string name = items[i].Current.Name?.Trim() ?? string.Empty;
+                    if (!string.IsNullOrEmpty(name))
+                        results.Add((name, items[i]));
+                }
+            }
+            catch { }
+            return results;
+        }
+
+        private static bool SelectTabElement(AutomationElement? element)
+        {
+            if (element == null) return false;
+            try
+            {
+                if (element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object? selObj) && selObj is SelectionItemPattern sel)
+                {
+                    sel.Select();
+                    return true;
+                }
+                if (element.TryGetCurrentPattern(InvokePattern.Pattern, out object? invObj) && invObj is InvokePattern inv)
+                {
+                    inv.Invoke();
+                    return true;
+                }
+            }
+            catch { }
+            return false;
         }
     }
 }

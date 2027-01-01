@@ -46,6 +46,25 @@
                 <TranslateTransform x:Name="IslandTranslate" X="0" Y="0" />
             </Grid.RenderTransform>
 
+            <!-- Layer A0: Separate Drop Shadow Layer (behind content so eye animations never redraw blur) -->
+            <Border x:Name="IslandShadowLayer"
+                    Width="168" Height="36"
+                    CornerRadius="18"
+                    Background="#FF0B0C10"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Top"
+                    IsHitTestVisible="False">
+                <Border.Effect>
+                    <DropShadowEffect x:Name="ShellShadow"
+                                      Color="Black"
+                                      BlurRadius="24"
+                                      ShadowDepth="4"
+                                      Direction="270"
+                                      Opacity="0.55"
+                                      RenderingBias="Performance" />
+                </Border.Effect>
+            </Border>
+
             <!-- Layer A: Ambient Red Blurred Glow behind the island (Active in expanded states only) -->
             <Border x:Name="IslandGlow"
                     Width="168" Height="36"
@@ -90,15 +109,6 @@
                     MouseLeave="OnIslandMouseLeave"
                     MouseLeftButtonDown="OnIslandClick"
                     MouseWheel="OnIslandMouseWheel">
-                <Border.Effect>
-                    <DropShadowEffect x:Name="ShellShadow"
-                                      Color="Black"
-                                      BlurRadius="24"
-                                      ShadowDepth="4"
-                                      Direction="270"
-                                      Opacity="0.55"
-                                      RenderingBias="Performance" />
-                </Border.Effect>
 
                 <!-- Context Menu for Visibility, Privacy, and Preferences -->
                 <Border.ContextMenu>
@@ -129,6 +139,7 @@
                         <!-- Microphone Privacy Controls -->
                         <MenuItem x:Name="MenuMuteMic" Header="Mute Microphone" IsCheckable="True" Click="OnMenuMuteMicClick" />
                         <MenuItem x:Name="MenuWakeWord" Header="Hey Buddy Wake Word" IsCheckable="True" Click="OnMenuWakeWordClick" />
+                        <MenuItem x:Name="MenuPreviewBuddyStates" Header="Preview Buddy States" Click="OnMenuPreviewBuddyStatesClick" />
 
                         <Separator Background="#2A2B36" />
 
@@ -203,6 +214,13 @@
                                                  Visibility="Collapsed"
                                                  Opacity="0" />
 
+                    <!-- Active Timer / Reminder View -->
+                    <controls:TimerDeck x:Name="TimerSlot"
+                                        HorizontalAlignment="Center"
+                                        VerticalAlignment="Center"
+                                        Visibility="Collapsed"
+                                        Opacity="0" />
+
                     <!-- Gaming Telemetry Chip -->
                     <controls:GamingChip x:Name="GamingSlot"
                                          HorizontalAlignment="Center"
@@ -236,35 +254,40 @@
                AllowsTransparency="True"
                StaysOpen="True"
                IsOpen="False">
-            <Border MaxWidth="480"
+            <Border x:Name="OverflowBorder"
+                    MaxWidth="520"
                     CornerRadius="14"
-                    Background="#EB0D0F16"
-                    BorderBrush="#33FFFFFF"
-                    BorderThickness="1"
-                    Padding="14,10">
-                <Border.Effect>
-                    <DropShadowEffect Color="Black" BlurRadius="18" ShadowDepth="4" Direction="270" Opacity="0.6" />
-                </Border.Effect>
-                <StackPanel>
+                    Background="#F00B0C10"
+                    BorderThickness="0"
+                    Padding="14,8">
+                <Grid>
                     <TextBlock x:Name="OverflowSpeechText"
-                               Foreground="#F5F5F7"
+                               Foreground="#F8FAFC"
                                FontFamily="Segoe UI Variable Text"
-                               FontSize="12"
+                               FontSize="14"
                                FontWeight="SemiBold"
+                               TextAlignment="Center"
                                TextWrapping="Wrap"
-                               Margin="0,0,0,4"
+                               TextTrimming="CharacterEllipsis"
+                               MaxHeight="40"
+                               Opacity="1"
                                Visibility="Collapsed" />
-                    <TextBlock x:Name="OverflowResultText"
-                               Foreground="#CBD5E1"
-                               FontFamily="Segoe UI Variable Text"
-                               FontSize="11.5"
-                               FontWeight="Normal"
-                               TextWrapping="Wrap"
-                               Visibility="Collapsed" />
-                    <controls:AssistantFeedbackControl x:Name="FeedbackSlot"
-                                                       Visibility="Collapsed"
-                                                       Margin="0,6,0,0" />
-                </StackPanel>
+                    <ScrollViewer x:Name="OverflowResultScroll"
+                                  MaxHeight="220"
+                                  VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled"
+                                  PanningMode="VerticalOnly"
+                                  Visibility="Collapsed">
+                        <TextBlock x:Name="OverflowResultText"
+                                   Foreground="#E2E8F0"
+                                   FontFamily="Segoe UI Variable Text"
+                                   FontSize="14"
+                                   FontWeight="Normal"
+                                   TextAlignment="Left"
+                                   TextWrapping="Wrap"
+                                   Opacity="1" />
+                    </ScrollViewer>
+                </Grid>
             </Border>
         </Popup>
     </Grid>

@@ -37,5 +37,7 @@
                        FontWeight="SemiBold"
                        IsHitTestVisible="False" />
         </Border>
+
+        <Canvas x:Name="NumberBadgesCanvas" IsHitTestVisible="False" />
     </Canvas>
 </Window>

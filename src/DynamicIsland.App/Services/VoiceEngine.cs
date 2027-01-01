@@ -345,36 +345,55 @@ namespace DynamicIsland.App.Services
                         SpeechDetected?.Invoke();
                         BuddyDiagnostics.Log("VoiceEngine", $"[VoiceActivity] Speech detected at chunk #{_utteranceChunkCount} (RMS={rms:F1} >= adaptive {threshold:F1}, NoiseFloor={_noiseFloorRms:F1})");
                     }
+                    var now = DateTime.UtcNow;
+                    if (_hasDetectedSpeech && _lastSpeechTime != DateTime.MinValue)
+                    {
+                        var gap = now - _lastSpeechTime;
+                        if (gap >= TimeSpan.FromMilliseconds(220))
+                        {
+                            VoiceEndpointingPolicy.RecordObservedPause(gap);
+                        }
+                    }
                     _hasDetectedSpeech = true;
-                    _lastSpeechTime = DateTime.UtcNow;
+                    _lastSpeechTime = now;
                     VoiceActivityDetected?.Invoke();
                 }
 
                 // Live CPU-only partial transcript while speaking (0 GPU VRAM, does not delay Whisper finalization)
-                if (_hasDetectedSpeech && _livePartialRecognizer != null)
+                if (_hasDetectedSpeech)
                 {
-                    try
+                    if (_livePartialRecognizer == null && _voskModel != null && _voskModelAvailable)
                     {
-                        _livePartialRecognizer.AcceptWaveform(buffer, bytesRecorded);
-                        string partialJson = _livePartialRecognizer.PartialResult();
-                        using var doc = JsonDocument.Parse(partialJson);
-                        if (doc.RootElement.TryGetProperty("partial", out var pProp))
+                        try { _livePartialRecognizer = new VoskRecognizer(_voskModel, SampleRate); }
+                        catch { _livePartialRecognizer = null; }
+                    }
+
+                    if (_livePartialRecognizer != null)
+                    {
+                        try
                         {
-                            string pText = (pProp.GetString() ?? string.Empty).Trim();
-                            if (!string.IsNullOrEmpty(pText) && !string.Equals(pText, _lastLivePartial, StringComparison.Ordinal))
+                            _livePartialRecognizer.AcceptWaveform(buffer, bytesRecorded);
+                            string partialJson = _livePartialRecognizer.PartialResult();
+                            using var doc = JsonDocument.Parse(partialJson);
+                            if (doc.RootElement.TryGetProperty("partial", out var pProp))
                             {
-                                _lastLivePartial = pText;
-                                PartialResult?.Invoke(pText);
+                                string pText = (pProp.GetString() ?? string.Empty).Trim();
+                                if (!string.IsNullOrEmpty(pText) && !string.Equals(pText, _lastLivePartial, StringComparison.Ordinal))
+                                {
+                                    _lastLivePartial = pText;
+                                    PartialResult?.Invoke(pText);
+                                }
                             }
                         }
+                        catch { }
                     }
-                    catch { }
                 }
 
-                // Single endpointing: silence after speech
+                // Single endpointing: adaptive silence after speech (0.6s complete vs 1.5s unfinished/long)
+                var silenceThreshold = VoiceEndpointingPolicy.ResolveAdaptiveSilenceAfterSpeech(_lastLivePartial);
                 if (_hasDetectedSpeech &&
                     _lastSpeechTime != DateTime.MinValue &&
-                    (DateTime.UtcNow - _lastSpeechTime) >= VoiceEndpointingPolicy.DefaultSilenceAfterSpeech &&
+                    (DateTime.UtcNow - _lastSpeechTime) >= silenceThreshold &&
                     _audioAccumulator.Length >= 4800) // At least 150ms of audio
                 {
                     _endpointTimer?.Change(Timeout.Infinite, Timeout.Infinite);
@@ -411,9 +430,10 @@ namespace DynamicIsland.App.Services
                 var now = DateTime.UtcNow;
                 var elapsed = now - _listeningStartTime;
 
+                var silenceThreshold = VoiceEndpointingPolicy.ResolveAdaptiveSilenceAfterSpeech(_lastLivePartial);
                 if (_hasDetectedSpeech &&
                     _lastSpeechTime != DateTime.MinValue &&
-                    (now - _lastSpeechTime) >= VoiceEndpointingPolicy.DefaultSilenceAfterSpeech &&
+                    (now - _lastSpeechTime) >= silenceThreshold &&
                     _audioAccumulator.Length >= 4800)
                 {
                     _endpointTimer?.Change(Timeout.Infinite, Timeout.Infinite);
@@ -529,8 +549,9 @@ namespace DynamicIsland.App.Services
                         string text = normResult.NormalizedTranscript;
                         double confidence = normResult.Confidence;
 
+                        BuddyDiagnostics.Log("VoiceEngine", $"[Timing] EndOfSpeech->Transcription={sw.ElapsedMilliseconds}ms (Engine=Whisper)");
                         BuddyDiagnostics.Log("VoiceEngine", $"Faster-Whisper finalized in {sw.ElapsedMilliseconds}ms: \"{text}\" (Raw: \"{result.Text}\", ASR Conf: {result.Confidence:F2}, Logprob: {result.AvgLogprob:F2}, Uncertain: {result.IsUncertain}, Clarification: {normResult.RequiresClarification})");
-                        BuddyDiagnostics.LogBrainTrace("VoiceEngine", $"[ASR][Whisper] Raw='{result.Text}' Normalized='{text}' Confidence={result.Confidence:F2}");
+                        BuddyDiagnostics.LogBrainTrace("VoiceEngine", $"[Timing] EndOfSpeech->Transcription={sw.ElapsedMilliseconds}ms | [ASR][Whisper] Raw='{result.Text}' Normalized='{text}' Confidence={result.Confidence:F2}");
 
                         SpeechRecognized?.Invoke(text, confidence);
                         return;
@@ -737,15 +758,12 @@ namespace DynamicIsland.App.Services
             {
                 if (_isListening || _isTranscribing) return;
 
-                if (_voskModel is not null)
+                if (_voskRecognizer is not null)
                 {
                     try
                     {
-                        _voskRecognizer?.Dispose();
+                        _voskRecognizer.Dispose();
                         _voskRecognizer = null;
-                        _voskModel.Dispose();
-                        _voskModel = null;
-                        _voskModelAvailable = false;
                     }
                     catch { }
                 }

@@ -23,7 +23,8 @@ namespace DynamicIsland.App.Services
         public string WhisperEndpoint { get; set; } = "http://localhost:11435";
         public string OllamaEndpoint { get; set; } = "http://localhost:11434";
         public string OllamaModel { get; set; } = "qwen3.5:4b";
-        public int MaxToolIterations { get; set; } = 30;
+        public int MaxToolIterations { get; set; } = 8;
+        public string LastGreetingPeriodKey { get; set; } = "";
     }
 
     /// <summary>

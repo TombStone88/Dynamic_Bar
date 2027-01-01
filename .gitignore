@@ -29,5 +29,18 @@ tools/BuddyBenchmark/models/
 debug_log.csv
 **/TestResults/
 
+# Backups, audio recordings, Python runtime & external models (keep src/DynamicIsland.App/Assets/)
+*.bak
+*.wav
+*.mp3
+*.pcm
+*.flac
+*.ogg
+**/PythonRuntime/
+*.gguf
+*.safetensors
+/vosk-model-small-en-in-0.4/
+tools/QwenFineTune/output/
+
 # Temporary files
 scratch/

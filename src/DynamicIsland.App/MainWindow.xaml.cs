@@ -35,6 +35,23 @@ namespace DynamicIsland.App
 
         // ── Buddy Assistant State ─────────────────────────────
         private DispatcherTimer? _assistantCollapseTimer;
+        private DispatcherTimer? _captionFadeTimer;
+        private SystemAlertMonitorService? _alertMonitor;
+        private readonly Queue<string> _pendingQuietAlerts = new();
+        private IntPtr _foregroundWinEventHook;
+        private User32.WinEventDelegate? _foregroundWinEventDelegate;
+        private DispatcherTimer? _sleepIdleTimer;
+        private DispatcherTimer? _failedReturnTimer;
+        private DispatcherTimer? _captionDotsTimer;
+        private DispatcherTimer? _statePreviewTimer;
+        private DispatcherTimer? _timerCountdownTick;
+        private DispatcherTimer? _timerCompletedDismissTimer;
+        private bool _isManualSleep;
+        private bool _isShowingTimerCompletion;
+        private volatile bool _isLlmWarmedUp;
+        private volatile bool _isSpeechWarmedUp;
+        private int _captionDotCount;
+        private volatile bool _isShowingBuddyResult;
         private readonly Stopwatch _speechStopwatch = new();
         private CancellationTokenSource? _activeBrainCts;
         private long _currentVoiceSessionId;
@@ -50,6 +67,7 @@ namespace DynamicIsland.App
         private IslandState _currentState = IslandState.Resting;
         private IslandState _previousState = IslandState.Resting;
         private bool _isAnimating;
+        private IslandState? _pendingState;
         private bool _isGameActive;
         private bool _isMediaPlaying;
 
@@ -209,15 +227,18 @@ namespace DynamicIsland.App
                 _voiceEngine.SpeechRecognized += OnSpeechRecognized;
                 _voiceEngine.PartialResult += OnPartialResult;
                 _voiceEngine.ListeningStateChanged += OnListeningStateChanged;
+                _voiceEngine.SpeechDetected += OnVoiceSpeechDetected;
+                _voiceEngine.VoiceActivityDetected += OnVoiceSpeechDetected;
                 _voiceEngine.NoSpeechTimedOut += OnVoiceNoSpeechTimedOut;
                 _voiceEngine.WhisperTimeoutOccurred += OnWhisperTimeoutOccurred;
 
-                // Pre-warm Faster-Whisper sidecar asynchronously
+                // Pre-warm Faster-Whisper sidecar + Ollama LLM asynchronously
                 _ = Task.Run(async () =>
                 {
                     try
                     {
                         await _voiceEngine.InitializeAsync().ConfigureAwait(false);
+                        _isSpeechWarmedUp = true;
                     }
                     catch (Exception ex)
                     {
@@ -225,25 +246,54 @@ namespace DynamicIsland.App
                     }
                 });
 
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        if (_buddyBrain?.IntelligenceProvider is DynamicIsland.App.Intelligence.Providers.OllamaProvider ollama)
+                        {
+                            _isLlmWarmedUp = await ollama.WarmUpAsync().ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            _isLlmWarmedUp = true;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        BuddyDiagnostics.Log("MainWindow", $"LLM pre-warm warning: {ex.Message}");
+                    }
+                });
+
                 // OpenWakeWord Engine (lightweight idle wake word detection)
                 _wakeWordEngine = new OpenWakeWordEngine();
                 _wakeWordEngine.WakeWordDetected += OnWakeWordDetected;
+                TranscriptOverflowPopup.Opened += (s, e) => CenterTranscriptPopup();
+                OverflowBorder.SizeChanged += (s, e) => CenterTranscriptPopup();
+                IslandShell.SizeChanged += (s, e) => CenterTranscriptPopup();
                 VoiceSlot.WakeWordToggleRequested += OnWakeWordToggleRequested;
+                VoiceSlot.StopRequested += () => CancelActiveBrainAndOverlay("Stop button clicked");
                 VoiceSlot.OverflowTextChanged += OnVoiceOverflowTextChanged;
-                FeedbackSlot.EditingStateChanged += isEditing =>
-                {
-                    _windowManager?.SetInputFocusable(isEditing);
-                    if (isEditing)
-                    {
-                        _voiceEngine?.PauseEndpointingTimers();
-                        _assistantCollapseTimer?.Stop();
-                        FeedbackSlot.FocusInput();
-                    }
-                };
+                VoiceSlot.VisualStateChanged += OnVoiceVisualStateChanged;
 
                 // Wire audio streaming to engines
                 _audioCaptureService.WakeWordDataAvailable += (buf, len) => _wakeWordEngine.FeedAudio(buf, len);
-                _audioCaptureService.SpeechDataAvailable += (buf, len) => _voiceEngine.FeedAudio(buf, len);
+                _audioCaptureService.SpeechDataAvailable += (buf, len) =>
+                {
+                    _voiceEngine.FeedAudio(buf, len);
+                    if (_currentState == IslandState.VoiceCompanion && _voiceEngine.IsListening && len >= 2)
+                    {
+                        double sumSq = 0;
+                        int samples = len / 2;
+                        for (int i = 0; i < samples; i++)
+                        {
+                            short s = (short)(buf[i * 2] | (buf[i * 2 + 1] << 8));
+                            sumSq += (double)s * s;
+                        }
+                        double rms = Math.Sqrt(sumSq / samples);
+                        _ = Dispatcher.BeginInvoke(() => VoiceSlot.SetAudioLevel(rms));
+                    }
+                };
 
                 // Buddy Brain coordinator & Screen Guidance Overlay
                 _buddyBrain = new BuddyBrain();
@@ -254,6 +304,18 @@ namespace DynamicIsland.App
                 };
                 _overlayWindow = new OverlayWindow();
                 FocusTimerService.Instance.TimerCompleted += OnFocusTimerCompleted;
+                FocusTimerService.Instance.TimerStarted += OnFocusTimerStarted;
+                FocusTimerService.Instance.TimerCancelled += OnFocusTimerCancelled;
+                TimerSlot.CancelOrDismissRequested += OnTimerSlotCancelOrDismiss;
+
+                // Resume 1s countdown immediately if a persisted timer/reminder survived restart
+                var initialTimer = FocusTimerService.Instance.GetStatus();
+                if (initialTimer.IsActive)
+                {
+                    StartTimerCountdownLoop();
+                    TimerSlot.UpdateCountdown(initialTimer);
+                    TransitionTo(IslandState.TimerDeck);
+                }
 
                 // Initialize installed application index in background (cached for instant lookup)
                 _ = Task.Run(async () =>
@@ -272,6 +334,11 @@ namespace DynamicIsland.App
                 WindowsToolRegistry.WakeWordToggled += OnToolWakeWordToggled;
                 WindowsToolRegistry.OverlayHighlightRequested += OnOverlayHighlightRequested;
                 WindowsToolRegistry.ClearOverlayRequested += OnClearOverlayRequested;
+                UiAutomationService.HighlightRequested += (bounds, label) => OnOverlayHighlightRequested(bounds, label);
+                UiAutomationService.NumberedCandidatesRequested += items =>
+                {
+                    _ = Dispatcher.BeginInvoke(() => _overlayWindow?.ShowNumberedBadges(items));
+                };
 
                 // Apply persisted microphone & wake-word privacy settings
                 ApplyMicrophoneState();
@@ -289,6 +356,17 @@ namespace DynamicIsland.App
                 _transferManager = LocalSendTransferManager.Instance;
                 _transferManager.TransferStarted += OnTransferStarted;
                 _transferManager.Start();
+
+                // Event-driven Battery (<=30%) & Browser Download Monitor
+                _alertMonitor = new SystemAlertMonitorService();
+                _alertMonitor.BatteryLowAlert += OnBatteryLowAlert;
+                _alertMonitor.DownloadCompleted += OnDownloadCompletedAlert;
+                _alertMonitor.Start();
+
+                // Event-driven Foreground Hook to flush Quiet Mode alerts when leaving fullscreen/games
+                _foregroundWinEventDelegate = OnForegroundWindowChangedEvent;
+                _foregroundWinEventHook = User32.SetWinEventHook(
+                    0x0003, 0x0003, IntPtr.Zero, _foregroundWinEventDelegate, 0, 0, 0x0000);
             }
             catch (Exception ex)
             {
@@ -333,34 +411,82 @@ namespace DynamicIsland.App
         {
             if (e.Key == Key.Escape)
             {
-                var now = DateTime.UtcNow;
-                if ((now - _lastEscapePressUtc) <= TimeSpan.FromMilliseconds(500))
+                if (IsVoiceSessionActive || _currentState == IslandState.VoiceCompanion)
                 {
-                    _lastEscapePressUtc = DateTime.MinValue;
-                    if (_isBrainExecuting)
-                    {
-                        CancelActiveBrainAndOverlay("Double-tap Escape kill switch");
-                        e.Handled = true;
-                    }
-                }
-                else
-                {
-                    _lastEscapePressUtc = now;
+                    CancelActiveBrainAndOverlay("Escape pressed");
+                    e.Handled = true;
+                    return;
                 }
             }
         }
 
         private void CancelActiveBrainAndOverlay(string reason)
         {
-            BuddyDiagnostics.Log("MainWindow", $"Kill switch triggered ({reason}). Cancelling active brain session and clearing overlay.");
+            BuddyDiagnostics.Log("MainWindow", $"Stop triggered ({reason}). Cancelling active session, showing Done briefly, then returning to normal pill.");
             _currentVoiceSessionId++;
             _isBrainExecuting = false;
+            _isShowingBuddyResult = false;
+            _isManualSleep = false;
+            _captionFadeTimer?.Stop();
+            _sleepIdleTimer?.Stop();
+            _failedReturnTimer?.Stop();
+            _captionDotsTimer?.Stop();
+            _statePreviewTimer?.Stop();
+            _assistantCollapseTimer?.Stop();
             _activeBrainCts?.Cancel();
+            _voiceEngine?.CancelActiveSession();
+            _audioCaptureService.SetRoute(AudioRoute.None);
+            _buddyBrain?.ClearPendingConfirmation();
             _overlayWindow?.ClearHighlight();
-            FeedbackSlot.ClearContext();
-            TranscriptOverflowPopup.IsOpen = false;
-            VoiceSlot.SetState(AssistantVisualState.Ready, "Cancelled", "");
-            ScheduleAssistantReturnToReady(TimeSpan.FromSeconds(1.5));
+
+            if (_currentState == IslandState.VoiceCompanion)
+            {
+                VoiceSlot.SetState(AssistantVisualState.Completed, "", "Glad to help you");
+                ScheduleStopDoneCollapse(TimeSpan.FromSeconds(1.5));
+            }
+            else
+            {
+                TranscriptOverflowPopup.IsOpen = false;
+                VoiceSlot.SetState(AssistantVisualState.Ready);
+                RearmWakeWordIfEnabled();
+                ResetAutoHideTimer();
+            }
+        }
+
+        private void ScheduleStopDoneCollapse(TimeSpan delay)
+        {
+            _assistantCollapseTimer?.Stop();
+            _assistantCollapseTimer = new DispatcherTimer { Interval = delay };
+            _assistantCollapseTimer.Tick += (_, _) =>
+            {
+                _assistantCollapseTimer.Stop();
+                if (_voiceEngine?.IsListening == true || _isBrainExecuting) return;
+
+                VoiceSlot.SetState(AssistantVisualState.Ready);
+                if (_currentState == IslandState.VoiceCompanion)
+                {
+                    TransitionTo(ResolveNormalPillState());
+                }
+
+                RearmWakeWordIfEnabled();
+                ResetAutoHideTimer();
+            };
+            _assistantCollapseTimer.Start();
+        }
+
+        private void RearmWakeWordIfEnabled()
+        {
+            if (!_settingsService.Settings.IsMicrophoneMuted && _wakeWordEngine.IsEnabled)
+            {
+                _audioCaptureService.SetRoute(AudioRoute.WakeWord);
+                if (!_audioCaptureService.IsCapturing) _audioCaptureService.Start();
+                _wakeWordEngine.Start();
+            }
+            else
+            {
+                _audioCaptureService.SetRoute(AudioRoute.None);
+                _audioCaptureService.Stop();
+            }
         }
 
         // ─────────────────────────────────────────────────────────
@@ -468,12 +594,6 @@ namespace DynamicIsland.App
                 };
                 collapseTimer.Start();
             }
-            else if (_currentState == IslandState.VoiceCompanion)
-            {
-                if (DictationService.Instance.IsActive || IsVoiceSessionActive) return;
-                TransitionTo(_isMediaPlaying ? IslandState.CompactMusic : IslandState.Resting);
-                ResetAutoHideTimer();
-            }
             else if (_currentState == IslandState.Resting || _currentState == IslandState.CompactMusic)
             {
                 ResetAutoHideTimer();
@@ -558,6 +678,13 @@ namespace DynamicIsland.App
 
         private void OnIslandClick(object sender, MouseButtonEventArgs e)
         {
+            if (_currentState == IslandState.VoiceCompanion && e.ClickCount == 2)
+            {
+                VoiceSlot.PlayDoubleClickTrick();
+                e.Handled = true;
+                return;
+            }
+
             if (_isIslandHidden)
             {
                 RevealIsland(immediate: false);
@@ -648,6 +775,7 @@ namespace DynamicIsland.App
         {
             Dispatcher.Invoke(() =>
             {
+                if (IsVoiceSessionActive || _currentState == IslandState.VoiceCompanion) return;
                 RevealIsland(immediate: true);
                 _autoHideTimer?.Stop();
 
@@ -724,13 +852,14 @@ namespace DynamicIsland.App
         {
             Dispatcher.Invoke(() =>
             {
+                VolumeSlot.UpdateVolume(volumePercent, isMuted);
+                if (IsVoiceSessionActive || _currentState == IslandState.VoiceCompanion) return;
                 // When system/hardware volume is changed, temporarily show the volume HUD
                 if (_currentState != IslandState.VolumeHud)
                 {
                     _preVolumeState = _currentState;
                     TransitionTo(IslandState.VolumeHud);
                 }
-                VolumeSlot.UpdateVolume(volumePercent, isMuted);
             });
         }
 
@@ -739,7 +868,12 @@ namespace DynamicIsland.App
         // ─────────────────────────────────────────────────────────
         public void TransitionTo(IslandState newState)
         {
-            if (_isAnimating || newState == _currentState) return;
+            if (_isAnimating)
+            {
+                _pendingState = newState;
+                return;
+            }
+            if (newState == _currentState) return;
 
             // Gaming telemetry takes precedence over manual transitions (except voice)
             if (_isGameActive && newState != IslandState.GamingTelemetry &&
@@ -760,7 +894,7 @@ namespace DynamicIsland.App
             // Expanded states and temporary HUDs must never auto-hide while active
             if (newState is IslandState.CalendarDeck or IslandState.ExpandedMusic or
                 IslandState.VoiceCompanion or IslandState.GamingTelemetry or IslandState.VolumeHud or
-                IslandState.FileTransfer)
+                IslandState.FileTransfer or IslandState.TimerDeck)
             {
                 _autoHideTimer?.Stop();
                 RevealIsland(immediate: true);
@@ -836,6 +970,9 @@ namespace DynamicIsland.App
             IslandShell.BeginAnimation(WidthProperty, widthTimeline);
             IslandShell.BeginAnimation(HeightProperty, heightTimeline);
 
+            IslandShadowLayer.BeginAnimation(WidthProperty, widthTimeline);
+            IslandShadowLayer.BeginAnimation(HeightProperty, heightTimeline);
+
             IslandGlow.BeginAnimation(WidthProperty, widthTimeline);
             IslandGlow.BeginAnimation(HeightProperty, heightTimeline);
 
@@ -844,8 +981,19 @@ namespace DynamicIsland.App
             AnimateCornerRadius(IslandShell.CornerRadius, targetRadius, duration.TimeSpan, target);
 
             // ── Step 4: Animate Glow & Inner Gradient Visibility (Expanded states only) ──
+            if (newState == IslandState.VoiceCompanion)
+            {
+                ApplyVoiceShellAppearance(VoiceSlot.CurrentState);
+            }
+            else
+            {
+                RestoreDefaultShellAppearance();
+            }
+
             bool enableGlow = IsGlowState(newState);
-            double targetGlowOpacity = enableGlow ? 0.95 : 0.0;
+            double targetGlowOpacity = newState == IslandState.VoiceCompanion && VoiceSlot.CurrentState == AssistantVisualState.Completed
+                ? 0.90
+                : (enableGlow ? 0.95 : 0.0);
             double targetInnerOpacity = enableGlow ? 0.85 : 0.0;
 
             var glowFade = new DoubleAnimation(targetGlowOpacity, duration)
@@ -921,6 +1069,11 @@ namespace DynamicIsland.App
                     {
                         TransitionTo(_isMediaPlaying ? IslandState.CompactMusic : IslandState.Resting);
                     }
+                    else if (_pendingState is IslandState pending && pending != _currentState)
+                    {
+                        _pendingState = null;
+                        TransitionTo(pending);
+                    }
                 };
 
                 newSlot.BeginAnimation(OpacityProperty, fadeIn);
@@ -937,6 +1090,7 @@ namespace DynamicIsland.App
             CompactMusicSlot,
             ExpandedMusicSlot,
             VoiceSlot,
+            TimerSlot,
             GamingSlot,
             VolumeSlot,
             FileTransferSlot
@@ -970,6 +1124,7 @@ namespace DynamicIsland.App
                 double radius = from.TopLeft + (to.TopLeft - from.TopLeft) * easedT;
                 var cr = new CornerRadius(radius);
                 IslandShell.CornerRadius = cr;
+                IslandShadowLayer.CornerRadius = cr;
                 IslandGlow.CornerRadius = cr;
                 InnerGradientOverlay.CornerRadius = cr;
 
@@ -981,6 +1136,7 @@ namespace DynamicIsland.App
                 {
                     timer.Stop();
                     IslandShell.CornerRadius = to;
+                    IslandShadowLayer.CornerRadius = to;
                     IslandGlow.CornerRadius = to;
                     InnerGradientOverlay.CornerRadius = to;
                     ContentGrid.Clip = new RectangleGeometry(new Rect(0, 0, targetDims.Width, targetDims.Height), to.TopLeft, to.TopLeft);
@@ -996,6 +1152,7 @@ namespace DynamicIsland.App
             IslandState.CompactMusic => CompactMusicSlot,
             IslandState.ExpandedMusic => ExpandedMusicSlot,
             IslandState.VoiceCompanion => VoiceSlot,
+            IslandState.TimerDeck => TimerSlot,
             IslandState.GamingTelemetry => GamingSlot,
             IslandState.VolumeHud => VolumeSlot,
             IslandState.FileTransfer => FileTransferSlot,
@@ -1040,7 +1197,7 @@ namespace DynamicIsland.App
                 InnerRedGradientBrush.GradientStops[2].Color = Color.FromArgb(0x00, themeColors.DeepColor.R, themeColors.DeepColor.G, themeColors.DeepColor.B);
 
                 // If media is currently active/playing and island is in Resting state, immediately transition to CompactMusic
-                if (info.IsPlaying && _currentState == IslandState.Resting && !_isGameActive)
+                if (info.IsPlaying && _currentState == IslandState.Resting && !_isGameActive && !IsVoiceSessionActive)
                 {
                     RevealIsland(immediate: false);
                     _autoHideTimer?.Stop();
@@ -1059,12 +1216,15 @@ namespace DynamicIsland.App
 
                 if (isPlaying)
                 {
-                    RevealIsland(immediate: false);
-                    _autoHideTimer?.Stop();
-
-                    if (_currentState == IslandState.Resting && !_isGameActive)
+                    if (!IsVoiceSessionActive && _currentState != IslandState.VoiceCompanion)
                     {
-                        TransitionTo(IslandState.CompactMusic);
+                        RevealIsland(immediate: false);
+                        _autoHideTimer?.Stop();
+
+                        if (_currentState == IslandState.Resting && !_isGameActive)
+                        {
+                            TransitionTo(IslandState.CompactMusic);
+                        }
                     }
                 }
                 else
@@ -1139,6 +1299,7 @@ namespace DynamicIsland.App
                     {
                         _lastNonBuddyHwnd = fg;
                         WindowsToolRegistry.LastActiveWindowHandle = fg;
+                        WindowLayoutService.Instance.RecordForegroundWindow(fg);
                     }
                 }
 
@@ -1147,9 +1308,11 @@ namespace DynamicIsland.App
                 // 1. Reveal island immediately if hidden
                 RevealIsland(immediate: true);
 
-                // 2. Cancel pending collapse and auto-hide timers
+                // 2. Cancel pending collapse, caption fade, and auto-hide timers
                 _autoHideTimer?.Stop();
                 _assistantCollapseTimer?.Stop();
+                _captionFadeTimer?.Stop();
+                _isShowingBuddyResult = false;
 
                 // 3. Cancel any in-flight brain processing and reset session token
                 _currentVoiceSessionId++;
@@ -1197,14 +1360,68 @@ namespace DynamicIsland.App
                 _wakeWordEngine?.Stop();
 
                 // 6. Expand Voice Companion card
+                _isManualSleep = false;
+                _statePreviewTimer?.Stop();
                 if (_currentState != IslandState.VoiceCompanion)
                 {
                     TransitionTo(IslandState.VoiceCompanion);
                 }
 
-                // 7. Update UI to Listening state and open mic immediately (zero greeting delay)
-                VoiceSlot.SetState(AssistantVisualState.Listening);
-                BuddyDiagnostics.Log("MainWindow", "State -> LISTENING");
+                // 7. Update UI to Idle eyes (or "Waking up" while cold-starting) and open mic immediately so first words aren't lost
+                bool needsWarmup = !_isSpeechWarmedUp || !_isLlmWarmedUp;
+                string? greetingToShow = null;
+                if (!needsWarmup && !IsQuietModeActive() &&
+                    GreetingPolicy.TryGetGreeting(DateTime.Now, _settingsService.Settings.LastGreetingPeriodKey, out string greeting, out string periodKey))
+                {
+                    _settingsService.Settings.LastGreetingPeriodKey = periodKey;
+                    _settingsService.Save();
+                    greetingToShow = greeting;
+                }
+
+                string initialCaption = needsWarmup ? "Waking up" : (greetingToShow ?? "");
+                VoiceSlot.SetState(AssistantVisualState.Ready, "", initialCaption);
+                if (!string.IsNullOrEmpty(greetingToShow))
+                {
+                    _isShowingBuddyResult = true;
+                    ScheduleCaptionFadeOut(TimeSpan.FromSeconds(3.0));
+                }
+                VoiceSlot.PlayWakeOvershoot();
+                BuddyDiagnostics.Log("MainWindow", needsWarmup ? "State -> WAKING UP (warming speech + LLM)" : "State -> IDLE (ready for speech)");
+                StartSleepIdleTimer();
+
+                if (needsWarmup)
+                {
+                    long warmupSessionId = _currentVoiceSessionId;
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            if (!_isSpeechWarmedUp && _voiceEngine != null)
+                            {
+                                await _voiceEngine.InitializeAsync().ConfigureAwait(false);
+                                _isSpeechWarmedUp = true;
+                            }
+                            if (!_isLlmWarmedUp && _buddyBrain?.IntelligenceProvider is DynamicIsland.App.Intelligence.Providers.OllamaProvider ollama)
+                            {
+                                _isLlmWarmedUp = await ollama.WarmUpAsync().ConfigureAwait(false);
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            _ = Dispatcher.BeginInvoke(() =>
+                            {
+                                if (warmupSessionId == _currentVoiceSessionId &&
+                                    _currentState == IslandState.VoiceCompanion &&
+                                    VoiceSlot.CurrentState == AssistantVisualState.Ready &&
+                                    string.Equals(OverflowResultText.Text, "Waking up", StringComparison.Ordinal))
+                                {
+                                    VoiceSlot.SetState(AssistantVisualState.Ready, "", "");
+                                }
+                            });
+                        }
+                    });
+                }
 
                 // 8. Start speech recognition FIRST before routing audio
                 _voiceEngine?.StartListening();
@@ -1337,13 +1554,17 @@ namespace DynamicIsland.App
                     // The only phrase still handled as a command is "stop dictation"
                     if (cleanSpoken is "stop dictation" or "exit dictation")
                     {
-                        BuddyDiagnostics.Log("MainWindow", "User commanded: stop dictation.");
+                        BuddyDiagnostics.Log("MainWindow", "User commanded: stop dictation (ending dictation only, keeping Buddy session active).");
                         DictationService.Instance.Stop("phrase_stop_dictation");
                         _assistantCollapseTimer?.Stop();
-                        _voiceEngine.StopListening();
-                        _audioCaptureService.SetRoute(AudioRoute.None);
-                        VoiceSlot.SetState(AssistantVisualState.Ready, "Dictation stopped", "");
-                        ScheduleAssistantReturnToReady(TimeSpan.FromSeconds(1.5));
+                        _isShowingBuddyResult = true;
+                        VoiceSlot.SetState(AssistantVisualState.Ready, "", "Dictation stopped");
+                        ScheduleCaptionFadeOut(TimeSpan.FromSeconds(3.0));
+                        _voiceEngine.StartListening();
+                        _audioCaptureService.SetRoute(AudioRoute.SpeechRecognition);
+                        _speechStopwatch.Restart();
+                        StartSessionTimeout(noSpeechTimeout: VoiceEndpointingPolicy.ContinuousSessionIdleTimeout);
+                        StartSleepIdleTimer();
                         return;
                     }
 
@@ -1416,31 +1637,65 @@ namespace DynamicIsland.App
                         return;
                     }
 
-                    BuddyDiagnostics.Log("MainWindow", "Speech recognition empty or unk after repeat. Returning to Ready.");
-                    VoiceSlot.SetState(AssistantVisualState.RecognitionFailed, text, "Didn't hear clearly. Please repeat or press Ctrl+Q.");
-                    ScheduleAssistantReturnToReady(TimeSpan.FromSeconds(2.0));
+                    BuddyDiagnostics.Log("MainWindow", "Speech recognition empty or unk after repeat. Showing Not Understand briefly then Idle.");
+                    VoiceSlot.SetState(AssistantVisualState.RecognitionFailed, text, "Didn't catch that clearly.");
+                    ScheduleFailedReturnToIdle(TimeSpan.FromSeconds(2.0));
+                    _voiceEngine.StartListening();
+                    _audioCaptureService.SetRoute(AudioRoute.SpeechRecognition);
+                    _speechStopwatch.Restart();
+                    StartSessionTimeout(noSpeechTimeout: VoiceEndpointingPolicy.ContinuousSessionIdleTimeout);
                     return;
                 }
 
-                // Explicit continuous-session exit phrases (checked before Case A/B/C and BuddyBrain)
-                static string NormalizeExitPhrase(string? value) =>
-                    (value ?? string.Empty).Trim().TrimEnd('.', '!', '?', ',').Trim().ToLowerInvariant();
+                // Auto-sleep or Manual Sleep wake-phrase handling (never send pure wake phrase to LLM)
+                bool wasSleeping = VoiceSlot.CurrentState == AssistantVisualState.Sleeping;
+                if (_isManualSleep || wasSleeping)
+                {
+                    if (VoiceEndpointingPolicy.IsManualWakePhrase(text))
+                    {
+                        BuddyDiagnostics.Log("MainWindow", $"Sleep wake phrase heard: \"{text}\"");
+                        _isManualSleep = false;
+                        VoiceSlot.SetState(AssistantVisualState.Ready, "", "");
+                        VoiceSlot.PlayWakeOvershoot();
+                        StartSleepIdleTimer();
+                        _voiceEngine.StartListening();
+                        _audioCaptureService.SetRoute(AudioRoute.SpeechRecognition);
+                        _speechStopwatch.Restart();
+                        StartSessionTimeout(noSpeechTimeout: VoiceEndpointingPolicy.ContinuousSessionIdleTimeout);
+                        return;
+                    }
 
-                static bool IsSessionExitPhrase(string? candidate) =>
-                    NormalizeExitPhrase(candidate) is
-                        "stop listening" or "stop buddy" or "close buddy" or "exit buddy" or
-                        "close lara" or "exit lara" or "that's all" or "thats all" or
-                        "goodbye" or "bye buddy" or "bye" or "close yourself";
+                    if (_isManualSleep)
+                    {
+                        _voiceEngine.StartListening();
+                        _audioCaptureService.SetRoute(AudioRoute.SpeechRecognition);
+                        _voiceEngine.PauseEndpointingTimers();
+                        return;
+                    }
+                }
+
+                // Manual Sleep command ("go to sleep" / "sleep mode")
+                if (VoiceEndpointingPolicy.IsManualSleepPhrase(text))
+                {
+                    BuddyDiagnostics.Log("MainWindow", $"Manual sleep phrase heard: \"{text}\"");
+                    _isManualSleep = true;
+                    _sleepIdleTimer?.Stop();
+                    _failedReturnTimer?.Stop();
+                    _captionDotsTimer?.Stop();
+                    _captionFadeTimer?.Stop();
+                    TranscriptOverflowPopup.IsOpen = false;
+                    VoiceSlot.SetState(AssistantVisualState.Sleeping, "", "");
+                    _voiceEngine.StartListening();
+                    _audioCaptureService.SetRoute(AudioRoute.SpeechRecognition);
+                    _voiceEngine.PauseEndpointingTimers();
+                    return;
+                }
 
                 string normalizedForExit = BuddySpeechNormalizer.Normalize(text, confidence).NormalizedTranscript;
-                if (IsSessionExitPhrase(text) || IsSessionExitPhrase(normalizedForExit))
+                if (VoiceEndpointingPolicy.IsSessionExitPhrase(text) || VoiceEndpointingPolicy.IsSessionExitPhrase(normalizedForExit))
                 {
                     BuddyDiagnostics.Log("MainWindow", $"User commanded session exit: \"{text}\" (normalized: \"{normalizedForExit}\").");
-                    _voiceEngine.StopListening();
-                    _audioCaptureService.SetRoute(AudioRoute.None);
-                    _buddyBrain?.ClearPendingConfirmation();
-                    VoiceSlot.SetState(AssistantVisualState.Ready, "Session ended", "");
-                    ScheduleAssistantReturnToReady(TimeSpan.FromSeconds(0.6));
+                    CancelActiveBrainAndOverlay("Exit phrase");
                     return;
                 }
 
@@ -1472,9 +1727,13 @@ namespace DynamicIsland.App
                     }
                     else
                     {
-                        BuddyDiagnostics.Log("MainWindow", $"Acoustic confidence too low ({asrConfidence:F2}) for \"{text}\". Requesting repeat.");
-                        VoiceSlot.SetState(AssistantVisualState.RecognitionFailed, text, "Didn't hear clearly. Please repeat or press Ctrl+Q.");
-                        ScheduleAssistantReturnToReady(TimeSpan.FromSeconds(2.0));
+                        BuddyDiagnostics.Log("MainWindow", $"Acoustic confidence too low ({asrConfidence:F2}) for \"{text}\". Showing Not Understand briefly then Idle.");
+                        VoiceSlot.SetState(AssistantVisualState.RecognitionFailed, text, "Didn't catch that clearly.");
+                        ScheduleFailedReturnToIdle(TimeSpan.FromSeconds(2.0));
+                        _voiceEngine.StartListening();
+                        _audioCaptureService.SetRoute(AudioRoute.SpeechRecognition);
+                        _speechStopwatch.Restart();
+                        StartSessionTimeout(noSpeechTimeout: VoiceEndpointingPolicy.ContinuousSessionIdleTimeout);
                         return;
                     }
                 }
@@ -1482,12 +1741,15 @@ namespace DynamicIsland.App
                 _consecutiveRepeatPrompts = 0;
 
                 // Replace live preview with final transcript and route straight to LLM-first BuddyBrain
+                // Waiting for speech must not count while Buddy is working
+                _sleepIdleTimer?.Stop();
+                _failedReturnTimer?.Stop();
+                _captionDotsTimer?.Stop();
+                _voiceEngine?.PauseEndpointingTimers();
                 var token = sessionCts.Token;
                 _lastExecutedToolName = null;
                 _lastExecutedToolArgs = null;
-                OverflowSpeechText.Text = $"\"{effectiveText}\"";
-                OverflowResultText.Text = $"Final ({_voiceEngine.LastRecognitionEngine})";
-                VoiceSlot.SetState(AssistantVisualState.Understanding, $"\"{effectiveText}\"", $"Heard via {_voiceEngine.LastRecognitionEngine}");
+                VoiceSlot.SetState(AssistantVisualState.Understanding, effectiveText);
                 _ = Task.Run(async () =>
                 {
                     _isBrainExecuting = true;
@@ -1514,6 +1776,7 @@ namespace DynamicIsland.App
                                         break;
                                     case BrainState.Executing:
                                         VoiceSlot.SetState(AssistantVisualState.Executing, progress.DisplayText, progress.ResultText);
+                                        VoiceSlot.TriggerStepHop();
                                         break;
                                     case BrainState.Completed:
                                         if (DictationService.Instance.IsActive)
@@ -1525,22 +1788,31 @@ namespace DynamicIsland.App
                                             StartSessionTimeout(TimeSpan.FromSeconds(60));
                                             break;
                                         }
-                                        VoiceSlot.SetState(AssistantVisualState.Completed, progress.DisplayText, progress.ResultText);
-                                        FeedbackSlot.SetInteractionContext(
-                                            text,
-                                            progress.ResultText ?? string.Empty,
-                                            _lastExecutedToolName,
-                                            _lastExecutedToolArgs,
-                                            progress.ResultText,
-                                            succeeded: true);
-                                        if (FeedbackSlot.Visibility == Visibility.Visible)
+                                        if (FocusTimerService.Instance.GetStatus().IsActive)
                                         {
-                                            TranscriptOverflowPopup.IsOpen = true;
+                                            _isShowingBuddyResult = false;
+                                            _sleepIdleTimer?.Stop();
+                                            _captionDotsTimer?.Stop();
+                                            _captionFadeTimer?.Stop();
+                                            TranscriptOverflowPopup.IsOpen = false;
+                                            _voiceEngine?.StopListening();
+                                            RearmWakeWordIfEnabled();
+                                            TimerSlot.UpdateCountdown(FocusTimerService.Instance.GetStatus());
+                                            TransitionTo(IslandState.TimerDeck);
+                                            break;
                                         }
+                                        _isShowingBuddyResult = true;
+                                        // Return to Idle eyes after each command (do not show Done or close)
+                                        VoiceSlot.SetState(AssistantVisualState.Ready, progress.DisplayText, progress.ResultText);
+                                        var fadeDelay = (!string.IsNullOrWhiteSpace(progress.ResultText) && (progress.ResultText.Length > 120 || progress.ResultText.Contains('\n')))
+                                            ? TimeSpan.FromSeconds(12.0)
+                                            : TimeSpan.FromSeconds(3.0);
+                                        ScheduleCaptionFadeOut(fadeDelay);
                                         _voiceEngine.StartListening();
                                         _audioCaptureService.SetRoute(AudioRoute.SpeechRecognition);
                                         _speechStopwatch.Restart();
                                         StartSessionTimeout(noSpeechTimeout: VoiceEndpointingPolicy.ContinuousSessionIdleTimeout);
+                                        StartSleepIdleTimer();
                                         break;
                                     case BrainState.Error:
                                         if (DictationService.Instance.IsActive)
@@ -1548,14 +1820,21 @@ namespace DynamicIsland.App
                                             VoiceSlot.SetState(AssistantVisualState.Dictation, progress.DisplayText, progress.ResultText);
                                             break;
                                         }
+                                        _isShowingBuddyResult = true;
                                         VoiceSlot.SetState(AssistantVisualState.Error, progress.DisplayText, progress.ResultText);
-                                        ScheduleAssistantReturnToReady(TimeSpan.FromSeconds(4.0));
+                                        ScheduleFailedReturnToIdle(TimeSpan.FromSeconds(2.0));
+                                        _voiceEngine.StartListening();
+                                        _audioCaptureService.SetRoute(AudioRoute.SpeechRecognition);
+                                        _speechStopwatch.Restart();
+                                        StartSessionTimeout(noSpeechTimeout: VoiceEndpointingPolicy.ContinuousSessionIdleTimeout);
                                         break;
                                     case BrainState.AwaitingConfirmation:
                                         if (DictationService.Instance.IsActive)
                                         {
                                             break;
                                         }
+                                        _captionFadeTimer?.Stop();
+                                        _isShowingBuddyResult = false;
                                         VoiceSlot.SetState(AssistantVisualState.AwaitingConfirmation, progress.DisplayText, progress.ResultText);
                                         _voiceEngine.StartListening();
                                         _audioCaptureService.SetRoute(AudioRoute.SpeechRecognition);
@@ -1577,8 +1856,13 @@ namespace DynamicIsland.App
                         BuddyDiagnostics.Log("MainWindow", $"Brain processing exception: {ex.Message}");
                         _ = Dispatcher.BeginInvoke(() =>
                         {
+                            _isShowingBuddyResult = true;
                             VoiceSlot.SetState(AssistantVisualState.Error, text, $"Error: {ex.Message}");
-                            ScheduleAssistantReturnToReady(TimeSpan.FromSeconds(3.5));
+                            ScheduleFailedReturnToIdle(TimeSpan.FromSeconds(2.0));
+                            _voiceEngine.StartListening();
+                            _audioCaptureService.SetRoute(AudioRoute.SpeechRecognition);
+                            _speechStopwatch.Restart();
+                            StartSessionTimeout(noSpeechTimeout: VoiceEndpointingPolicy.ContinuousSessionIdleTimeout);
                         });
                     }
                     finally
@@ -1634,29 +1918,81 @@ namespace DynamicIsland.App
 
             Dispatcher.BeginInvoke(() =>
             {
-                if (_currentState == IslandState.VoiceCompanion && _voiceEngine.IsListening)
+                if (_currentState != IslandState.VoiceCompanion || !_voiceEngine.IsListening || _isManualSleep)
+                    return;
+
+                _sleepIdleTimer?.Stop();
+                _failedReturnTimer?.Stop();
+
+                if (text is "Hearing speech..." or "Whisper starting..." or "Starting Whisper...")
                 {
-                    VoiceSlot.SetPartialText(text);
-                    if (!string.IsNullOrWhiteSpace(text) && text != "Hearing speech...")
-                    {
-                        OverflowSpeechText.Text = text;
-                        OverflowResultText.Text = "Listening (live)...";
-                        TranscriptOverflowPopup.IsOpen = true;
-                    }
+                    StartCaptionDotsIfEmpty();
+                    return;
                 }
+
+                _captionDotsTimer?.Stop();
+                if (VoiceSlot.CurrentState != AssistantVisualState.Listening)
+                {
+                    VoiceSlot.SetState(AssistantVisualState.Listening);
+                }
+                VoiceSlot.SetPartialText(text);
             });
         }
 
-        private void OnListeningStateChanged(bool isListening)
+        private void OnVoiceSpeechDetected()
         {
-            Dispatcher.Invoke(() =>
+            Dispatcher.BeginInvoke(() =>
             {
-                if (DictationService.Instance.IsActive) return;
-                if (isListening && _currentState == IslandState.VoiceCompanion)
+                if (_currentState != IslandState.VoiceCompanion || _isBrainExecuting || DictationService.Instance.IsActive || _isManualSleep)
+                    return;
+
+                // Refresh active non-Buddy window & element under mouse when user starts speaking
+                UiAutomationService.CapturePointUnderMouseOnSpeechStart();
+                IntPtr fg = User32.GetForegroundWindow();
+                if (WindowLayoutService.Instance.IsEligibleWindowHandle(fg))
+                {
+                    _lastNonBuddyHwnd = fg;
+                    WindowsToolRegistry.LastActiveWindowHandle = fg;
+                    WindowLayoutService.Instance.RecordForegroundWindow(fg);
+                }
+
+                _sleepIdleTimer?.Stop();
+                _failedReturnTimer?.Stop();
+                _captionFadeTimer?.Stop();
+                _isShowingBuddyResult = false;
+                VoiceSlot.ClearCaption();
+                StartCaptionDotsIfEmpty();
+
+                if (VoiceSlot.CurrentState is AssistantVisualState.Ready or AssistantVisualState.Sleeping or AssistantVisualState.Error or AssistantVisualState.RecognitionFailed)
                 {
                     VoiceSlot.SetState(AssistantVisualState.Listening);
                 }
             });
+        }
+
+        private void StartCaptionDotsIfEmpty()
+        {
+            if (_captionDotsTimer?.IsEnabled == true) return;
+            _captionDotCount = 1;
+            VoiceSlot.SetPartialText("•");
+            _captionDotsTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(320) };
+            _captionDotsTimer.Tick += (_, _) =>
+            {
+                if (_currentState != IslandState.VoiceCompanion || _isBrainExecuting || _isManualSleep)
+                {
+                    _captionDotsTimer?.Stop();
+                    return;
+                }
+                _captionDotCount = (_captionDotCount % 3) + 1;
+                string dots = _captionDotCount switch { 1 => "•", 2 => "• •", _ => "• • •" };
+                VoiceSlot.SetPartialText(dots);
+            };
+            _captionDotsTimer.Start();
+        }
+
+        private void OnListeningStateChanged(bool isListening)
+        {
+            // Keep Idle eyes (Ready) until SpeechDetected or PartialResult indicates active speech.
         }
 
         private void StartSessionTimeout(TimeSpan? timeout = null, TimeSpan? noSpeechTimeout = null)
@@ -1674,6 +2010,14 @@ namespace DynamicIsland.App
             {
                 if (_currentState != IslandState.VoiceCompanion) return;
 
+                // Waiting for speech must not count while Buddy is still working or waiting for my answer
+                bool isWaitingForAnswer = !string.IsNullOrEmpty(_buddyBrain?.PendingAction);
+                if (!VoiceEndpointingPolicy.ShouldCountSilenceTimeout(_isBrainExecuting, isWaitingForAnswer))
+                {
+                    BuddyDiagnostics.Log("MainWindow", "Ignoring no-speech timeout while Buddy is working or waiting for answer.");
+                    return;
+                }
+
                 if (DictationService.Instance.IsActive)
                 {
                     BuddyDiagnostics.Log("MainWindow", "Dictation silence timeout (60s) reached. Turning dictation off.");
@@ -1684,20 +2028,165 @@ namespace DynamicIsland.App
                     return;
                 }
 
+                BuddyDiagnostics.Log("MainWindow", isMaxDuration
+                    ? "Max recording safety cap reached. Returning to normal pill."
+                    : "20s silence timeout elapsed without speech. Returning to normal pill.");
+
+                _isShowingBuddyResult = false;
+                _captionFadeTimer?.Stop();
+                _sleepIdleTimer?.Stop();
+                _failedReturnTimer?.Stop();
+                _assistantCollapseTimer?.Stop();
+                _voiceEngine?.StopListening();
                 _audioCaptureService.SetRoute(AudioRoute.None);
                 _buddyBrain?.ClearPendingConfirmation();
-                if (isMaxDuration)
-                {
-                    BuddyDiagnostics.Log("MainWindow", "Max recording safety cap reached. Recovering session to Ready.");
-                    VoiceSlot.SetState(AssistantVisualState.RecognitionFailed, "Session timeout", "Session timed out. Press Ctrl+Q to try again.");
-                }
-                else
-                {
-                    BuddyDiagnostics.Log("MainWindow", "No-speech timeout elapsed without detected speech. Recovering session to Ready.");
-                    VoiceSlot.SetState(AssistantVisualState.RecognitionFailed, "No-speech timeout", "No speech detected. Press Ctrl+Q to try again.");
-                }
-                ScheduleAssistantReturnToReady(TimeSpan.FromSeconds(2.0));
+                TranscriptOverflowPopup.IsOpen = false;
+                VoiceSlot.SetState(AssistantVisualState.Ready);
+                TransitionTo(ResolveNormalPillState());
+                RearmWakeWordIfEnabled();
+                ResetAutoHideTimer();
             });
+        }
+
+        private static string FormatTwoLineTail(string? text, int maxChars = 90)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+            string clean = text.Trim().Replace("\r", " ").Replace("\n", " ");
+            if (clean.Length <= maxChars) return clean;
+            return "…" + clean[^(maxChars - 1)..].TrimStart();
+        }
+
+        private void ScheduleCaptionFadeOut(TimeSpan delay)
+        {
+            _captionFadeTimer?.Stop();
+            _captionFadeTimer = new DispatcherTimer { Interval = delay };
+            _captionFadeTimer.Tick += (_, _) =>
+            {
+                _captionFadeTimer.Stop();
+                _isShowingBuddyResult = false;
+                if (string.IsNullOrEmpty(_buddyBrain?.PendingAction))
+                {
+                    OverflowSpeechText.Visibility = Visibility.Collapsed;
+                    OverflowResultScroll.Visibility = Visibility.Collapsed;
+                    TranscriptOverflowPopup.IsOpen = false;
+                }
+            };
+            _captionFadeTimer.Start();
+        }
+
+        private void StartSleepIdleTimer()
+        {
+            if (DictationService.Instance.IsActive || _isManualSleep) return;
+
+            _sleepIdleTimer?.Stop();
+            _sleepIdleTimer = new DispatcherTimer { Interval = VoiceEndpointingPolicy.SleepIdleDelay };
+            _sleepIdleTimer.Tick += (_, _) =>
+            {
+                _sleepIdleTimer?.Stop();
+                if (_currentState != IslandState.VoiceCompanion || DictationService.Instance.IsActive || _isManualSleep) return;
+                bool isWaitingForAnswer = !string.IsNullOrEmpty(_buddyBrain?.PendingAction);
+                if (!VoiceEndpointingPolicy.ShouldCountSilenceTimeout(_isBrainExecuting, isWaitingForAnswer)) return;
+
+                if (VoiceSlot.CurrentState == AssistantVisualState.Ready)
+                {
+                    VoiceSlot.SetState(AssistantVisualState.Sleeping);
+                    BuddyDiagnostics.Log("MainWindow", "10s silence -> State -> SLEEP");
+                }
+            };
+            _sleepIdleTimer.Start();
+        }
+
+        private void ScheduleFailedReturnToIdle(TimeSpan delay)
+        {
+            _failedReturnTimer?.Stop();
+            _failedReturnTimer = new DispatcherTimer { Interval = delay };
+            _failedReturnTimer.Tick += (_, _) =>
+            {
+                _failedReturnTimer?.Stop();
+                _isShowingBuddyResult = false;
+                if (_currentState != IslandState.VoiceCompanion || _isBrainExecuting) return;
+
+                if (VoiceSlot.CurrentState is AssistantVisualState.Error or AssistantVisualState.RecognitionFailed)
+                {
+                    VoiceSlot.SetState(AssistantVisualState.Ready, "", "");
+                    TranscriptOverflowPopup.IsOpen = false;
+                    StartSleepIdleTimer();
+                }
+            };
+            _failedReturnTimer.Start();
+        }
+
+        private void OnVoiceVisualStateChanged(AssistantVisualState state)
+        {
+            if (_currentState != IslandState.VoiceCompanion) return;
+            ApplyVoiceShellAppearance(state);
+
+            // Widen the bar slightly while Hearing, return to 200 otherwise
+            double targetWidth = state == AssistantVisualState.Listening ? 214.0 : 200.0;
+            var widthAnim = new DoubleAnimation(targetWidth, TimeSpan.FromMilliseconds(200))
+            {
+                EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+            };
+            IslandShell.BeginAnimation(WidthProperty, widthAnim);
+            IslandGlow.BeginAnimation(WidthProperty, widthAnim.Clone());
+
+            bool showGlow = state is AssistantVisualState.Completed or AssistantVisualState.Error or AssistantVisualState.RecognitionFailed;
+            var glowFade = new DoubleAnimation(showGlow ? 0.90 : 0.0, TimeSpan.FromMilliseconds(200))
+            {
+                EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+            };
+            IslandGlow.BeginAnimation(OpacityProperty, glowFade);
+        }
+
+        private void ApplyVoiceShellAppearance(AssistantVisualState state)
+        {
+            IslandShadowLayer.Opacity = 0;
+            IslandShell.Background = Brushes.Black;
+
+            bool hasColoredBorder = state is AssistantVisualState.Completed or AssistantVisualState.Error or AssistantVisualState.RecognitionFailed;
+            IslandShell.BorderThickness = hasColoredBorder ? new Thickness(1.5) : new Thickness(0);
+
+            var animDur = TimeSpan.FromMilliseconds(200);
+            var ease = new QuadraticEase { EasingMode = EasingMode.EaseOut };
+
+            Color borderColor = state switch
+            {
+                AssistantVisualState.Completed => Color.FromRgb(0x22, 0xC5, 0x5E),
+                AssistantVisualState.Error or AssistantVisualState.RecognitionFailed => Color.FromRgb(0xEF, 0x44, 0x44),
+                _ => Colors.Transparent
+            };
+
+            if (IslandShell.BorderBrush is not SolidColorBrush borderBrush || borderBrush.IsFrozen)
+            {
+                borderBrush = new SolidColorBrush(Colors.Transparent);
+                IslandShell.BorderBrush = borderBrush;
+            }
+            borderBrush.BeginAnimation(SolidColorBrush.ColorProperty, new ColorAnimation(borderColor, animDur) { EasingFunction = ease });
+
+            Color glowColor = state switch
+            {
+                AssistantVisualState.Completed => Color.FromArgb(0x66, 0x22, 0xC5, 0x5E),
+                AssistantVisualState.Error or AssistantVisualState.RecognitionFailed => Color.FromArgb(0x66, 0xEF, 0x44, 0x44),
+                _ => Colors.Transparent
+            };
+
+            if (IslandGlow.Background is not SolidColorBrush glowBrush || glowBrush.IsFrozen)
+            {
+                glowBrush = new SolidColorBrush(Colors.Transparent);
+                IslandGlow.Background = glowBrush;
+            }
+            glowBrush.BeginAnimation(SolidColorBrush.ColorProperty, new ColorAnimation(glowColor, animDur) { EasingFunction = ease });
+        }
+
+        private void RestoreDefaultShellAppearance()
+        {
+            IslandShadowLayer.Opacity = 1;
+            if (TryFindResource("IslandBackgroundBrush") is Brush bgBrush)
+                IslandShell.Background = bgBrush;
+            if (TryFindResource("GlassBorderBrush") is Brush borderBrush)
+                IslandShell.BorderBrush = borderBrush;
+            IslandShell.BorderThickness = new Thickness(1);
+            IslandGlow.Background = AmbientRedGlowBrush;
         }
 
         private void OnVoiceOverflowTextChanged(string? speechText, string? resultText, bool show)
@@ -1708,43 +2197,60 @@ namespace DynamicIsland.App
                 return;
             }
 
-            if (FeedbackSlot.IsEditingCorrection)
-            {
-                TranscriptOverflowPopup.IsOpen = true;
-                return;
-            }
-
             if (!show)
             {
                 OverflowSpeechText.Visibility = Visibility.Collapsed;
-                OverflowResultText.Visibility = Visibility.Collapsed;
-                TranscriptOverflowPopup.IsOpen = FeedbackSlot.Visibility == Visibility.Visible;
+                OverflowResultScroll.Visibility = Visibility.Collapsed;
+                TranscriptOverflowPopup.IsOpen = false;
                 return;
             }
 
-            if (!string.IsNullOrWhiteSpace(speechText))
+            var fadeIn = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(140))
             {
-                OverflowSpeechText.Text = speechText.Trim();
-                OverflowSpeechText.Visibility = Visibility.Visible;
+                EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+            };
+
+            if (!string.IsNullOrWhiteSpace(resultText))
+            {
+                OverflowSpeechText.Visibility = Visibility.Collapsed;
+                string fullResult = resultText.Trim();
+                bool isLongAnswer = fullResult.Length > 120 || fullResult.Contains('\n');
+                OverflowResultText.TextAlignment = isLongAnswer ? TextAlignment.Left : TextAlignment.Center;
+                if (!string.Equals(OverflowResultText.Text, fullResult, StringComparison.Ordinal) ||
+                    OverflowResultScroll.Visibility != Visibility.Visible)
+                {
+                    OverflowResultText.Text = fullResult;
+                    OverflowResultScroll.Visibility = Visibility.Visible;
+                    OverflowResultScroll.ScrollToTop();
+                    OverflowResultText.BeginAnimation(OpacityProperty, fadeIn);
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(speechText))
+            {
+                OverflowResultScroll.Visibility = Visibility.Collapsed;
+                string formatted = FormatTwoLineTail(speechText);
+                if (!string.Equals(OverflowSpeechText.Text, formatted, StringComparison.Ordinal) ||
+                    OverflowSpeechText.Visibility != Visibility.Visible)
+                {
+                    bool wasVisible = OverflowSpeechText.Visibility == Visibility.Visible;
+                    OverflowSpeechText.Text = formatted;
+                    OverflowSpeechText.Visibility = Visibility.Visible;
+                    if (!wasVisible)
+                    {
+                        OverflowSpeechText.BeginAnimation(OpacityProperty, fadeIn);
+                    }
+                }
             }
             else
             {
                 OverflowSpeechText.Visibility = Visibility.Collapsed;
-            }
-
-            if (!string.IsNullOrWhiteSpace(resultText))
-            {
-                OverflowResultText.Text = resultText.Trim();
-                OverflowResultText.Visibility = Visibility.Visible;
-            }
-            else
-            {
-                OverflowResultText.Visibility = Visibility.Collapsed;
+                OverflowResultScroll.Visibility = Visibility.Collapsed;
             }
 
             TranscriptOverflowPopup.IsOpen =
                 OverflowSpeechText.Visibility == Visibility.Visible ||
-                OverflowResultText.Visibility == Visibility.Visible;
+                OverflowResultScroll.Visibility == Visibility.Visible;
+            CenterTranscriptPopup();
         }
 
         private void OnWhisperTimeoutOccurred()
@@ -1764,7 +2270,7 @@ namespace DynamicIsland.App
         private bool IsVoiceSessionActive =>
             _voiceEngine?.IsListening == true ||
             _isBrainExecuting ||
-            FeedbackSlot.IsEditingCorrection ||
+            _isShowingBuddyResult ||
             !string.IsNullOrEmpty(_buddyBrain?.PendingAction);
 
         private void ScheduleAssistantReturnToReady(TimeSpan delay)
@@ -1780,14 +2286,13 @@ namespace DynamicIsland.App
 
                 _voiceEngine?.StopListening();
                 _buddyBrain?.ClearPendingConfirmation();
-                FeedbackSlot.ClearContext();
 
                 VoiceSlot.SetState(AssistantVisualState.Ready);
 
                 // Morph back to resting or compact music
                 if (_currentState == IslandState.VoiceCompanion)
                 {
-                    TransitionTo(_isMediaPlaying ? IslandState.CompactMusic : IslandState.Resting);
+                    TransitionTo(ResolveNormalPillState());
                 }
 
                 // Return microphone capture to wake-word detection or stop if muted
@@ -1819,6 +2324,7 @@ namespace DynamicIsland.App
 
                 if (isActive)
                 {
+                    if (IsVoiceSessionActive || _currentState == IslandState.VoiceCompanion) return;
                     GamingSlot.SetGameName(gameName);
                     _perfMonitor?.Start();
                     TransitionTo(IslandState.GamingTelemetry);
@@ -1831,6 +2337,7 @@ namespace DynamicIsland.App
                     {
                         TransitionTo(_isMediaPlaying ? IslandState.CompactMusic : IslandState.Resting);
                     }
+                    FlushPendingQuietAlertsIfReady();
                 }
             });
         }
@@ -1859,6 +2366,11 @@ namespace DynamicIsland.App
 
             if (DictationService.Instance.IsActive) return;
             if (_currentState == IslandState.VoiceCompanion && IsVoiceSessionActive) return;
+            if (FocusTimerService.Instance.GetStatus().IsActive || _isShowingTimerCompletion)
+            {
+                if (_isIslandHidden) RevealIsland(immediate: false);
+                return;
+            }
 
             // When music is playing, the compact DynamicIsland pill must remain visible and not auto-hide
             if (_isMediaPlaying || _currentState == IslandState.CompactMusic || _currentState == IslandState.ExpandedMusic)
@@ -1886,6 +2398,11 @@ namespace DynamicIsland.App
 
             if (DictationService.Instance.IsActive) return;
             if (_currentState == IslandState.VoiceCompanion && IsVoiceSessionActive) return;
+            if (FocusTimerService.Instance.GetStatus().IsActive || _isShowingTimerCompletion)
+            {
+                if (_isIslandHidden) RevealIsland(immediate: false);
+                return;
+            }
 
             // Never auto-hide when music is active
             if (_isMediaPlaying || _currentState == IslandState.CompactMusic || _currentState == IslandState.ExpandedMusic)
@@ -1906,6 +2423,17 @@ namespace DynamicIsland.App
             }
         }
 
+        private void CenterTranscriptPopup()
+        {
+            if (!TranscriptOverflowPopup.IsOpen) return;
+            double barW = IslandShell.ActualWidth;
+            double popW = OverflowBorder.ActualWidth;
+            if (barW > 0 && popW > 0)
+            {
+                TranscriptOverflowPopup.HorizontalOffset = (barW - popW) / 2.0;
+            }
+        }
+
         private void HideIsland()
         {
             if (_isIslandHidden) return;
@@ -1914,6 +2442,7 @@ namespace DynamicIsland.App
             if (_isHovering || (IslandContextMenu != null && IslandContextMenu.IsOpen)) return;
 
             _isIslandHidden = true;
+            _clockTimer?.Stop();
             TranscriptOverflowPopup.IsOpen = false;
 
             // Slide upwards leaving ~5px visible at top screen edge (or completely hidden in Hidden mode)
@@ -1939,6 +2468,7 @@ namespace DynamicIsland.App
             if (!_isIslandHidden) return;
 
             _isIslandHidden = false;
+            if (_clockTimer != null && !_clockTimer.IsEnabled) _clockTimer.Start();
             _suppressHoverDwell = true; // Prevent dwell timer immediately opening calendar on reveal!
 
             if (immediate)
@@ -2033,6 +2563,64 @@ namespace DynamicIsland.App
             ApplyMicrophoneState();
         }
 
+        private void OnMenuPreviewBuddyStatesClick(object sender, RoutedEventArgs e)
+        {
+            _statePreviewTimer?.Stop();
+            _sleepIdleTimer?.Stop();
+            _failedReturnTimer?.Stop();
+            _captionDotsTimer?.Stop();
+            _voiceEngine?.StopListening();
+            _audioCaptureService.SetRoute(AudioRoute.None);
+
+            if (_currentState != IslandState.VoiceCompanion)
+            {
+                TransitionTo(IslandState.VoiceCompanion);
+            }
+
+            var tour = new (AssistantVisualState State, string Caption)[]
+            {
+                (AssistantVisualState.Ready, ""),
+                (AssistantVisualState.Listening, "Open Chrome and search weather"),
+                (AssistantVisualState.Understanding, "Open Chrome and search weather"),
+                (AssistantVisualState.Executing, "Opening Chrome"),
+                (AssistantVisualState.Error, "Didn't catch that clearly"),
+                (AssistantVisualState.Completed, "Glad to help you"),
+                (AssistantVisualState.Sleeping, ""),
+                (AssistantVisualState.AwaitingConfirmation, "Close this window?"),
+                (AssistantVisualState.Ready, "")
+            };
+
+            int idx = 0;
+            VoiceSlot.SetState(tour[0].State, "", tour[0].Caption);
+            VoiceSlot.PlayWakeOvershoot();
+
+            _statePreviewTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.8) };
+            _statePreviewTimer.Tick += (_, _) =>
+            {
+                idx++;
+                if (idx >= tour.Length)
+                {
+                    _statePreviewTimer?.Stop();
+                    TransitionTo(_isMediaPlaying ? IslandState.CompactMusic : IslandState.Resting);
+                    RearmWakeWordIfEnabled();
+                    ResetAutoHideTimer();
+                    return;
+                }
+
+                var (st, cap) = tour[idx];
+                VoiceSlot.SetState(st, "", cap);
+                if (st == AssistantVisualState.Listening)
+                {
+                    VoiceSlot.SetAudioLevel(480);
+                }
+                else if (st == AssistantVisualState.Executing)
+                {
+                    VoiceSlot.TriggerStepHop();
+                }
+            };
+            _statePreviewTimer.Start();
+        }
+
         private void OnMenuExitClick(object sender, RoutedEventArgs e)
         {
             Close();
@@ -2049,29 +2637,196 @@ namespace DynamicIsland.App
         // ─────────────────────────────────────────────────────────
         // CLEANUP
         // ─────────────────────────────────────────────────────────
+        private bool IsQuietModeActive()
+        {
+            if (_isGameActive) return true;
+            IntPtr fg = User32.GetForegroundWindow();
+            if (fg == IntPtr.Zero) return false;
+            var helper = new System.Windows.Interop.WindowInteropHelper(this);
+            if (fg == helper.Handle) return false;
+            return User32.IsFullscreen(fg);
+        }
+
+        private void OnForegroundWindowChangedEvent(
+            IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
+            int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
+        {
+            WindowLayoutService.Instance.RecordForegroundWindow(hwnd);
+            if (_pendingQuietAlerts.Count > 0)
+            {
+                _ = Dispatcher.BeginInvoke(FlushPendingQuietAlertsIfReady);
+            }
+        }
+
+        private void OnBatteryLowAlert(int percent)
+        {
+            _ = Dispatcher.BeginInvoke(() => HandleBarAlert($"Battery at {percent}% — plug in soon"));
+        }
+
+        private void OnDownloadCompletedAlert(string fileName)
+        {
+            _ = Dispatcher.BeginInvoke(() => HandleBarAlert($"Download complete: {fileName}"));
+        }
+
+        private void HandleBarAlert(string message)
+        {
+            if (IsQuietModeActive())
+            {
+                _pendingQuietAlerts.Enqueue(message);
+                return;
+            }
+            ShowTransientBarAlert(message);
+        }
+
+        private void FlushPendingQuietAlertsIfReady()
+        {
+            if (_pendingQuietAlerts.Count == 0 || IsQuietModeActive()) return;
+            string next = _pendingQuietAlerts.Dequeue();
+            ShowTransientBarAlert(next);
+        }
+
+        private void ShowTransientBarAlert(string message)
+        {
+            RevealIsland(immediate: true);
+            if (_currentState != IslandState.VoiceCompanion)
+            {
+                TransitionTo(IslandState.VoiceCompanion);
+            }
+
+            _isShowingBuddyResult = true;
+            VoiceSlot.SetState(AssistantVisualState.Ready, "", message);
+            ScheduleCaptionFadeOut(TimeSpan.FromSeconds(3.5));
+
+            if (_voiceEngine?.IsListening != true && !_isBrainExecuting)
+            {
+                ScheduleAssistantReturnToReady(TimeSpan.FromSeconds(3.8));
+            }
+        }
+
+        private IslandState ResolveNormalPillState()
+        {
+            if (FocusTimerService.Instance.GetStatus().IsActive || _isShowingTimerCompletion)
+                return IslandState.TimerDeck;
+            return _isMediaPlaying ? IslandState.CompactMusic : IslandState.Resting;
+        }
+
+        private void StartTimerCountdownLoop()
+        {
+            if (_timerCountdownTick != null && _timerCountdownTick.IsEnabled) return;
+            _timerCountdownTick = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            _timerCountdownTick.Tick += (_, _) =>
+            {
+                var snap = FocusTimerService.Instance.TickCheck();
+                if (!snap.IsActive)
+                {
+                    StopTimerCountdownLoop();
+                    return;
+                }
+
+                TimerSlot.UpdateCountdown(snap);
+                if (!IsVoiceSessionActive &&
+                    _currentState != IslandState.VoiceCompanion &&
+                    _currentState != IslandState.TimerDeck &&
+                    _currentState != IslandState.VolumeHud &&
+                    _currentState != IslandState.FileTransfer)
+                {
+                    TransitionTo(IslandState.TimerDeck);
+                }
+            };
+            _timerCountdownTick.Start();
+        }
+
+        private void StopTimerCountdownLoop()
+        {
+            _timerCountdownTick?.Stop();
+            _timerCountdownTick = null;
+        }
+
+        private void OnFocusTimerStarted(FocusTimerSnapshot snapshot)
+        {
+            _ = Dispatcher.BeginInvoke(() =>
+            {
+                _isShowingTimerCompletion = false;
+                _timerCompletedDismissTimer?.Stop();
+                TimerSlot.UpdateCountdown(snapshot);
+                StartTimerCountdownLoop();
+                RevealIsland(immediate: true);
+                if (!_isBrainExecuting && _voiceEngine?.IsListening != true)
+                {
+                    TransitionTo(IslandState.TimerDeck);
+                }
+                ResetAutoHideTimer();
+            });
+        }
+
+        private void OnFocusTimerCancelled()
+        {
+            _ = Dispatcher.BeginInvoke(() =>
+            {
+                StopTimerCountdownLoop();
+                _isShowingTimerCompletion = false;
+                _timerCompletedDismissTimer?.Stop();
+                if (_currentState == IslandState.TimerDeck)
+                {
+                    TransitionTo(_isMediaPlaying ? IslandState.CompactMusic : IslandState.Resting);
+                }
+                ResetAutoHideTimer();
+            });
+        }
+
+        private void OnTimerSlotCancelOrDismiss()
+        {
+            if (_isShowingTimerCompletion)
+            {
+                DismissTimerCompletion();
+                return;
+            }
+            FocusTimerService.Instance.CancelTimer();
+        }
+
+        private void DismissTimerCompletion()
+        {
+            _isShowingTimerCompletion = false;
+            _timerCompletedDismissTimer?.Stop();
+            if (_currentState == IslandState.TimerDeck)
+            {
+                TransitionTo(ResolveNormalPillState());
+            }
+            ResetAutoHideTimer();
+        }
+
         private void OnFocusTimerCompleted(string label)
         {
             _ = Dispatcher.BeginInvoke(() =>
             {
-                try
+                bool quiet = IsQuietModeActive();
+                if (!quiet)
                 {
-                    System.Media.SystemSounds.Exclamation.Play();
+                    try { System.Media.SystemSounds.Asterisk.Play(); } catch { }
                 }
-                catch { }
 
+                _isShowingTimerCompletion = true;
+                TimerSlot.ShowCompleted(label);
                 RevealIsland(immediate: true);
-                if (_currentState != IslandState.VoiceCompanion)
+                if (!IsVoiceSessionActive && _currentState != IslandState.VoiceCompanion)
                 {
-                    TransitionTo(IslandState.VoiceCompanion);
+                    TransitionTo(IslandState.TimerDeck);
                 }
-                VoiceSlot.SetState(AssistantVisualState.Completed, "Timer Complete", $"{label} finished!");
-                ScheduleAssistantReturnToReady(TimeSpan.FromSeconds(4.0));
+
+                _timerCompletedDismissTimer?.Stop();
+                _timerCompletedDismissTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.5) };
+                _timerCompletedDismissTimer.Tick += (_, _) => DismissTimerCompletion();
+                _timerCompletedDismissTimer.Start();
             });
         }
 
         private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
         {
             FocusTimerService.Instance.TimerCompleted -= OnFocusTimerCompleted;
+            FocusTimerService.Instance.TimerStarted -= OnFocusTimerStarted;
+            FocusTimerService.Instance.TimerCancelled -= OnFocusTimerCancelled;
+            StopTimerCountdownLoop();
+            _timerCompletedDismissTimer?.Stop();
             if (_isTrackingActive)
             {
                 CompositionTarget.Rendering -= OnCompositionRendering;
@@ -2094,6 +2849,12 @@ namespace DynamicIsland.App
             _assistantCollapseTimer?.Stop();
             TranscriptOverflowPopup.IsOpen = false;
 
+            _alertMonitor?.Dispose();
+            if (_foregroundWinEventHook != IntPtr.Zero)
+            {
+                User32.UnhookWinEvent(_foregroundWinEventHook);
+                _foregroundWinEventHook = IntPtr.Zero;
+            }
             _windowManager?.Dispose();
             _mediaManager?.Dispose();
             _wakeWordEngine?.Dispose();

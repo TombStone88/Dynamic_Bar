@@ -134,6 +134,34 @@ namespace DynamicIsland.App.Intelligence.Providers
             }
         }
 
+        /// <summary>
+        /// Pre-warms the Ollama model in VRAM so the first voice command has no cold-start delay.
+        /// </summary>
+        public async Task<bool> WarmUpAsync(CancellationToken ct = default)
+        {
+            try
+            {
+                var payload = new Dictionary<string, object>
+                {
+                    ["model"] = _modelName,
+                    ["prompt"] = "",
+                    ["stream"] = false,
+                    ["keep_alive"] = "5m"
+                };
+                string json = JsonSerializer.Serialize(payload, JsonOptions);
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{_endpoint}/api/generate")
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json")
+                };
+                using var resp = await _httpClient.SendAsync(req, ct).ConfigureAwait(false);
+                return resp.IsSuccessStatusCode;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public Task<AssistantResponse> ChatAsync(AssistantRequest request, CancellationToken ct = default)
             => ChatStreamingAsync(request, onPartialContent: null, stream: false, ct);
 
@@ -378,7 +406,7 @@ namespace DynamicIsland.App.Intelligence.Providers
                 ["messages"] = messages,
                 ["stream"] = stream,
                 ["think"] = false,
-                ["keep_alive"] = "15m",
+                ["keep_alive"] = "5m",
                 ["options"] = new Dictionary<string, object>
                 {
                     ["temperature"] = request.Temperature,

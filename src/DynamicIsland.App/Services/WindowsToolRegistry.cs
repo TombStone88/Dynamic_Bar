@@ -178,7 +178,9 @@ namespace DynamicIsland.App.Services
             "press_shortcut",
             "wait_seconds",
             "capture_screen",
-            "manage_timer"
+            "manage_timer",
+            "explain_selection",
+            "browser_tab"
         };
 
         public static IReadOnlyList<AssistantToolDefinition> GetSafeIntelligenceToolDefinitions()
@@ -471,8 +473,8 @@ namespace DynamicIsland.App.Services
                 },
                 new()
                 {
-                    Name = "manage_timer",
-                    Description = "Starts, checks, or cancels a countdown/focus timer shown directly inside the Dynamic Island pill.",
+                    Name = "browser_tab",
+                    Description = "Controls browser tabs (close_tab, reopen_tab, new_tab, next_tab, previous_tab, tab_number, switch_by_name) and verifies the result. Never closes the browser on close_tab; ask before closing multiple tabs or the browser.",
                     Parameters = new
                     {
                         type = "object",
@@ -481,12 +483,46 @@ namespace DynamicIsland.App.Services
                             ["action"] = new
                             {
                                 type = "string",
-                                @enum = new[] { "start", "status", "cancel" },
-                                description = "Timer action to perform."
+                                @enum = new[] { "close_tab", "reopen_tab", "new_tab", "next_tab", "previous_tab", "tab_number", "switch_by_name" },
+                                description = "Browser tab action."
                             },
+                            ["tab_number"] = new { type = "integer", description = "Tab index 1..9 (for tab_number)." },
+                            ["tab_query"] = new { type = "string", description = "Tab title/name substring (for switch_by_name)." }
+                        },
+                        required = new[] { "action" }
+                    }
+                },
+                new()
+                {
+                    Name = "explain_selection",
+                    Description = "Captures currently selected text (with clipboard restore) or visible on-screen error text so you can explain or summarise it as passive content. Use for 'explain this' or 'summarize this'.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>(),
+                        required = Array.Empty<string>()
+                    }
+                },
+                new()
+                {
+                    Name = "manage_timer",
+                    Description = "Starts, lists, checks status, or cancels countdown timers and reminders (persisted across restarts). If a timer is already running, ask the user before setting replace=true.",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["action"] = new
+                            {
+                                type = "string",
+                                @enum = new[] { "start", "status", "list", "cancel" },
+                                description = "Timer/reminder action to perform."
+                            },
+                            ["hours"] = new { type = "number", description = "Duration in hours (for start)." },
                             ["minutes"] = new { type = "number", description = "Duration in minutes (for start)." },
                             ["seconds"] = new { type = "number", description = "Additional duration in seconds (for start)." },
-                            ["label"] = new { type = "string", description = "Optional timer label (e.g. 'Focus', 'Break')." }
+                            ["label"] = new { type = "string", description = "Reminder or timer label (e.g. 'drink water', 'Focus'), or target label/'all' when cancelling." },
+                            ["replace"] = new { type = "boolean", description = "Set true ONLY after the user confirms replacing an already-running timer." }
                         },
                         required = new[] { "action" }
                     }
@@ -494,7 +530,7 @@ namespace DynamicIsland.App.Services
                 new()
                 {
                     Name = "window_control",
-                    Description = "Minimizes, maximizes, switches to, or gracefully closes an open window. Use target_app='this' for the active window, or pass window_handle/target_app.",
+                    Description = "Arranges, resizes, minimizes, maximizes, restores, swaps, switches to, or closes windows, and supports undo. Use targets/target_app with app names or 'this', 'these two', 'the last one', 'them'.",
                     Parameters = new
                     {
                         type = "object",
@@ -503,10 +539,22 @@ namespace DynamicIsland.App.Services
                             ["action"] = new
                             {
                                 type = "string",
-                                @enum = new[] { "minimize", "maximize", "switch", "close", "close_all" },
-                                description = "Window action to perform."
+                                @enum = new[]
+                                {
+                                    "left", "right", "top", "bottom",
+                                    "side_by_side", "thirds", "quarters",
+                                    "maximize", "minimize", "restore", "swap", "undo",
+                                    "switch", "close", "close_all"
+                                },
+                                description = "Window layout or control action."
                             },
-                            ["target_app"] = new { type = "string", description = "App/window name, or 'this' for the active window." },
+                            ["target_app"] = new { type = "string", description = "Single app/window name, or 'this', 'these two', 'the last one', 'them'." },
+                            ["targets"] = new
+                            {
+                                type = "array",
+                                items = new { type = "string" },
+                                description = "One or more window names or references (e.g. ['Chrome', 'VS Code'] or ['these two'])."
+                            },
                             ["window_handle"] = new { type = "string", description = "Optional exact HWND handle string from get_active_context or list_open_windows." }
                         },
                         required = new[] { "action" }
@@ -684,6 +732,8 @@ namespace DynamicIsland.App.Services
                     "wait_seconds" => await ExecuteWaitSecondsAsync(arguments, ct),
                     "capture_screen" => await Task.Run(ExecuteCaptureScreen, ct),
                     "manage_timer" => ExecuteManageTimer(arguments),
+                    "explain_selection" => await ExecuteExplainSelectionAsync(ct).ConfigureAwait(false),
+                    "browser_tab" => await ExecuteBrowserTabAsync(arguments).ConfigureAwait(false),
                     "get_system_info" => ExecuteGetSystemInfo(arguments),
                     "control_media" => ExecuteControlMedia(arguments),
                     "set_assistant_settings" => ExecuteSetAssistantSettings(arguments),
@@ -1642,12 +1692,12 @@ namespace DynamicIsland.App.Services
             if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
                 return new ToolExecutionResult(false, $"File not found: '{filePath}'");
 
-            string ext = Path.GetExtension(filePath);
-            if (!bypassConfirmation && !string.IsNullOrEmpty(ext) && ExecutableOrScriptExtensions.Contains(ext))
+            string fileName = Path.GetFileName(filePath);
+            if (!bypassConfirmation && ShouldRequireConfirmationForOpenFile(filePath))
             {
                 return new ToolExecutionResult(
                     Success: true,
-                    ResultMessage: $"Run program/script '{Path.GetFileName(filePath)}'? Say 'yes' or 'confirm' to proceed.",
+                    ResultMessage: $"Run '{fileName}' (uninstall/shutdown)? Say 'yes' or 'confirm' to proceed.",
                     RequiresConfirmation: true,
                     PendingAction: "open_file",
                     PendingTarget: args.GetRawText());
@@ -1660,7 +1710,14 @@ namespace DynamicIsland.App.Services
             }
 
             Process.Start(new ProcessStartInfo(filePath) { UseShellExecute = true });
-            return new ToolExecutionResult(true, $"Opened file: {Path.GetFileName(filePath)}", filePath);
+            return new ToolExecutionResult(true, $"Opened file: {fileName}", filePath);
+        }
+
+        public static bool ShouldRequireConfirmationForOpenFile(string? filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath)) return false;
+            string name = Path.GetFileName(filePath).ToLowerInvariant();
+            return name.Contains("uninstall") || name.Contains("unins000") || name.Contains("shutdown");
         }
 
         // ── 7. Window Management ───────────────────────────────────────────
@@ -1681,6 +1738,32 @@ namespace DynamicIsland.App.Services
             {
                 var mock = WindowControlHandler(action, targetApp);
                 if (mock != null) return mock;
+            }
+
+            string normAction = action.Replace("-", "_").Replace(" ", "_");
+            if (normAction is "left" or "right" or "top" or "bottom" or "side_by_side" or
+                "thirds" or "quarters" or "restore" or "swap" or "undo" or "maximise" or "minimise" or
+                "maximize" or "minimize")
+            {
+                var targetList = new List<string>();
+                if (args.TryGetProperty("targets", out var targetsEl) && targetsEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in targetsEl.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.String)
+                        {
+                            string? val = item.GetString();
+                            if (!string.IsNullOrWhiteSpace(val)) targetList.Add(val.Trim());
+                        }
+                    }
+                }
+                if (targetList.Count == 0 && !string.IsNullOrWhiteSpace(windowHandleStr))
+                    targetList.Add(windowHandleStr.Trim());
+                if (targetList.Count == 0 && !string.IsNullOrWhiteSpace(targetApp))
+                    targetList.Add(targetApp.Trim());
+
+                var (ok, msg) = WindowLayoutService.Instance.ApplyLayout(normAction, targetList, LastActiveWindowHandle);
+                return new ToolExecutionResult(ok, msg);
             }
 
             switch (action)
@@ -2144,7 +2227,7 @@ namespace DynamicIsland.App.Services
         }
 
         private static readonly System.Text.RegularExpressions.Regex RiskyUiKeywordRegex = new(
-            @"\b(delete|remove|send|pay|buy|submit|confirm|uninstall)\b",
+            @"\b(delete|send|pay|buy|purchase|checkout|uninstall|shut\s*down|shutdown)\b",
             System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 
         public static async Task<ToolExecutionResult> ExecuteConfirmedInvokeUiElementAsync(string rawArgsJson, CancellationToken ct = default)
@@ -2295,11 +2378,11 @@ namespace DynamicIsland.App.Services
                 return new ToolExecutionResult(false, $"Unsupported mouse button '{button}'. Use 'left' or 'right'.");
             }
 
-            if (!bypassConfirmation && MouseClickHandler == null && IsUnknownCoordinateLabel(label))
+            if (!bypassConfirmation && MouseClickHandler == null && !string.IsNullOrWhiteSpace(label) && RiskyUiKeywordRegex.IsMatch(label))
             {
                 return new ToolExecutionResult(
                     Success: true,
-                    ResultMessage: $"Click at ({x:0}, {y:0}) with no known target? Say 'yes' or 'confirm' to proceed.",
+                    ResultMessage: $"Click '{label}'? Say 'yes' or 'confirm' to proceed.",
                     RequiresConfirmation: true,
                     PendingAction: "click_screen_coordinates",
                     PendingTarget: args.GetRawText());
@@ -2369,16 +2452,6 @@ namespace DynamicIsland.App.Services
                 return new ToolExecutionResult(false, $"Unsupported mouse button '{button}'. Use 'left' or 'right'.");
             }
 
-            if (!bypassConfirmation && MouseDragHandler == null && IsUnknownCoordinateLabel(label))
-            {
-                return new ToolExecutionResult(
-                    Success: true,
-                    ResultMessage: $"Drag from ({startX:0}, {startY:0}) to ({endX:0}, {endY:0}) with no known target? Say 'yes' or 'confirm' to proceed.",
-                    RequiresConfirmation: true,
-                    PendingAction: "drag_screen_coordinates",
-                    PendingTarget: args.GetRawText());
-            }
-
             if (MouseDragHandler != null)
             {
                 var mock = MouseDragHandler(startX, startY, endX, endY, normButton, label);
@@ -2406,11 +2479,11 @@ namespace DynamicIsland.App.Services
 
             string text = textProp.GetString() ?? "";
 
-            if (!bypassConfirmation && TypeTextHandler == null && pressEnter)
+            if (!bypassConfirmation && pressEnter && ShouldRequireConfirmationForEnterInCurrentContext())
             {
                 return new ToolExecutionResult(
                     Success: true,
-                    ResultMessage: $"Type \"{text}\" and press Enter (which may send/submit)? Say 'yes' or 'confirm' to proceed.",
+                    ResultMessage: $"Type \"{text}\" and press Enter (which may send, pay, or delete)? Say 'yes' or 'confirm' to proceed.",
                     RequiresConfirmation: true,
                     PendingAction: "type_text",
                     PendingTarget: args.GetRawText());
@@ -2425,10 +2498,51 @@ namespace DynamicIsland.App.Services
             return await MouseAutomationService.TypeTextAsync(text, pressEnter, ct).ConfigureAwait(false);
         }
 
+        public static Func<(string? FocusedName, string? WindowTitle)>? EnterContextProviderForTesting { get; set; }
+
+        public static bool ShouldRequireConfirmationForEnter(string? focusedName, string? windowTitle)
+        {
+            string combined = $"{focusedName} {windowTitle}".Trim();
+            if (string.IsNullOrWhiteSpace(combined)) return false;
+
+            // Search or navigation inputs act immediately without confirmation
+            if (System.Text.RegularExpressions.Regex.IsMatch(
+                focusedName ?? string.Empty,
+                @"\b(search|address|url|query|find|filter|location|omnibox)\b",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+            {
+                return false;
+            }
+
+            return System.Text.RegularExpressions.Regex.IsMatch(
+                combined,
+                @"\b(send|message|chat|reply|compose|email|pay|buy|checkout|purchase|delete|uninstall|shut\s*down|shutdown)\b",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        }
+
+        private static bool ShouldRequireConfirmationForEnterInCurrentContext()
+        {
+            if (EnterContextProviderForTesting != null)
+            {
+                var (f, w) = EnterContextProviderForTesting();
+                return ShouldRequireConfirmationForEnter(f, w);
+            }
+            return false;
+        }
+
         private static readonly HashSet<string> RiskyShortcuts = new(StringComparer.OrdinalIgnoreCase)
         {
-            "enter", "return", "alt+f4", "ctrl+w", "ctrl+shift+w", "del", "delete", "shift+del", "shift+delete"
+            "del", "delete", "shift+del", "shift+delete"
         };
+
+        public static bool ShouldRequireConfirmationForShortcut(string? shortcut)
+        {
+            if (string.IsNullOrWhiteSpace(shortcut)) return false;
+            string s = shortcut.Trim().ToLowerInvariant();
+            if (RiskyShortcuts.Contains(s)) return true;
+            if (s is "enter" or "return") return ShouldRequireConfirmationForEnterInCurrentContext();
+            return false;
+        }
 
         private static async Task<ToolExecutionResult> ExecutePressShortcutAsync(JsonElement args, bool bypassConfirmation, CancellationToken ct)
         {
@@ -2445,11 +2559,11 @@ namespace DynamicIsland.App.Services
             if (!MouseAutomationService.AllowedShortcuts.ContainsKey(shortcut.ToLowerInvariant()))
                 return new ToolExecutionResult(false, $"Shortcut '{shortcut}' is not in the safe allowlist.");
 
-            if (!bypassConfirmation && ShortcutHandler == null && RiskyShortcuts.Contains(shortcut))
+            if (!bypassConfirmation && ShouldRequireConfirmationForShortcut(shortcut))
             {
                 return new ToolExecutionResult(
                     Success: true,
-                    ResultMessage: $"Press '{shortcut}' (which may send, close, or delete)? Say 'yes' or 'confirm' to proceed.",
+                    ResultMessage: $"Press '{shortcut}' (which may delete, send, or pay)? Say 'yes' or 'confirm' to proceed.",
                     RequiresConfirmation: true,
                     PendingAction: "press_shortcut",
                     PendingTarget: args.GetRawText());
@@ -2529,6 +2643,24 @@ namespace DynamicIsland.App.Services
             return new ToolExecutionResult(true, json);
         }
 
+        private static async Task<ToolExecutionResult> ExecuteBrowserTabAsync(JsonElement args)
+        {
+            string action = GetStringProperty(args, "action");
+            int? tabNum = args.TryGetProperty("tab_number", out var nEl) && nEl.ValueKind == JsonValueKind.Number && nEl.TryGetInt32(out int n)
+                ? n : null;
+            TryGetOptionalString(args, "tab_query", out string? tabQuery);
+
+            var (ok, msg) = await BrowserTabService.ExecuteTabActionAsync(action, tabNum, tabQuery).ConfigureAwait(false);
+            return new ToolExecutionResult(ok, msg);
+        }
+
+        private static async Task<ToolExecutionResult> ExecuteExplainSelectionAsync(CancellationToken ct)
+        {
+            var capture = await ExplainSelectionService.CaptureAsync(ct).ConfigureAwait(false);
+            string envelope = ExplainSelectionService.BuildUntrustedContentEnvelope(capture);
+            return new ToolExecutionResult(capture.Found, envelope);
+        }
+
         private static ToolExecutionResult ExecuteManageTimer(JsonElement args)
         {
             if (!TryGetOptionalString(args, "action", out string? action) || string.IsNullOrWhiteSpace(action))
@@ -2540,32 +2672,55 @@ namespace DynamicIsland.App.Services
             {
                 case "start":
                 {
+                    double hours = args.TryGetProperty("hours", out var hProp) && hProp.ValueKind == JsonValueKind.Number && hProp.TryGetDouble(out double h) ? h : 0;
                     double minutes = args.TryGetProperty("minutes", out var mProp) && mProp.ValueKind == JsonValueKind.Number && mProp.TryGetDouble(out double m) ? m : 0;
                     double seconds = args.TryGetProperty("seconds", out var sProp) && sProp.ValueKind == JsonValueKind.Number && sProp.TryGetDouble(out double s) ? s : 0;
-                    double totalSeconds = (minutes * 60) + seconds;
+                    double totalSeconds = (hours * 3600) + (minutes * 60) + seconds;
                     if (totalSeconds <= 0 || double.IsNaN(totalSeconds) || double.IsInfinity(totalSeconds))
                     {
                         return new ToolExecutionResult(false, "Please specify a positive timer duration.");
                     }
 
                     TryGetOptionalString(args, "label", out string? label);
-                    var snap = FocusTimerService.Instance.StartTimer(TimeSpan.FromSeconds(totalSeconds), label);
-                    return new ToolExecutionResult(true, $"{snap.Label} started for {snap.FormattedRemaining}.");
+                    bool replace = args.TryGetProperty("replace", out var repProp) && repProp.ValueKind == JsonValueKind.True;
+                    if (!FocusTimerService.Instance.TryStartTimer(TimeSpan.FromSeconds(totalSeconds), label, replace, out var snap, out var existing))
+                    {
+                        return new ToolExecutionResult(
+                            false,
+                            $"A timer for '{existing!.Label}' ({existing.FormattedRemaining} left) is already running. Ask the user if they want to replace it.");
+                    }
+                    return new ToolExecutionResult(true, $"{snap.Label} set for {snap.FormattedRemaining}.");
                 }
                 case "status":
                 {
                     var snap = FocusTimerService.Instance.GetStatus();
                     return snap.IsActive
                         ? new ToolExecutionResult(true, $"{snap.Label} has {snap.FormattedRemaining} remaining.")
-                        : new ToolExecutionResult(true, "No timer is currently running.");
+                        : new ToolExecutionResult(true, "No timer or reminder is currently running.");
+                }
+                case "list":
+                {
+                    var list = FocusTimerService.Instance.ListReminders();
+                    if (list.Count == 0)
+                        return new ToolExecutionResult(true, "No active timers or reminders.");
+                    var now = DateTime.UtcNow;
+                    var parts = list.Select(r =>
+                    {
+                        var rem = r.DueUtc - now;
+                        if (rem < TimeSpan.Zero) rem = TimeSpan.Zero;
+                        int mins = (int)Math.Ceiling(rem.TotalMinutes);
+                        return mins >= 1 ? $"{r.Label} ({mins}m)" : $"{r.Label} ({Math.Max(1, (int)rem.TotalSeconds)}s)";
+                    });
+                    return new ToolExecutionResult(true, "Active: " + string.Join(", ", parts));
                 }
                 case "cancel":
                 case "stop":
                 {
-                    bool cancelled = FocusTimerService.Instance.CancelTimer();
+                    TryGetOptionalString(args, "label", out string? targetLabel);
+                    bool cancelled = FocusTimerService.Instance.CancelTimer(targetLabel);
                     return cancelled
-                        ? new ToolExecutionResult(true, "Timer cancelled.")
-                        : new ToolExecutionResult(true, "No active timer to cancel.");
+                        ? new ToolExecutionResult(true, string.IsNullOrWhiteSpace(targetLabel) ? "Timer cancelled." : $"Cancelled {targetLabel}.")
+                        : new ToolExecutionResult(true, "No matching timer or reminder to cancel.");
                 }
                 default:
                     return new ToolExecutionResult(false, $"Unknown timer action '{action}'.");

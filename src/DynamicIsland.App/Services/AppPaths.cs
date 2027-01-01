@@ -16,6 +16,7 @@ namespace DynamicIsland.App.Services
             AppFolderName);
 
         public static string SettingsFilePath => Path.Combine(LocalAppDataRoot, "settings.json");
+        public static string RemindersFilePath => Path.Combine(LocalAppDataRoot, "reminders.json");
         public static string LogsDirectory => Path.Combine(LocalAppDataRoot, "Logs");
         public static string LearningDirectory => Path.Combine(LocalAppDataRoot, "Learning");
         public static string UserProfileFilePath => Path.Combine(LearningDirectory, "user_profile.json");

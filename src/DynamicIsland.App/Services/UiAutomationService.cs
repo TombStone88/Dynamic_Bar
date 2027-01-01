@@ -41,6 +41,15 @@ namespace DynamicIsland.App.Services
     {
         public const int MaxElements = 120;
 
+        public sealed record UnderMouseElementInfo(string Name, string ControlType, string AutomationId, Rect Bounds);
+
+        public static event Action<Rect, string>? HighlightRequested;
+        public static event Action<IReadOnlyList<(int Number, Rect Bounds)>>? NumberedCandidatesRequested;
+
+        private static readonly object DisambiguationLock = new();
+        private static UnderMouseElementInfo? _elementUnderMouseOnSpeechStart;
+        private static List<(AutomationElement Element, string Name, Rect Bounds)> _pendingDisambiguation = new();
+
         private static readonly JsonSerializerOptions CompactJsonOptions = new()
         {
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase
@@ -62,6 +71,12 @@ namespace DynamicIsland.App.Services
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT { public int X, Y; }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out POINT lpPoint);
 
         /// <summary>
         /// Resolves the target application window handle. If TombBar/LARA itself currently holds
@@ -429,6 +444,65 @@ namespace DynamicIsland.App.Services
             }
         }
 
+        public static void CapturePointUnderMouseOnSpeechStart()
+        {
+            try
+            {
+                if (!GetCursorPos(out var pt))
+                {
+                    _elementUnderMouseOnSpeechStart = null;
+                    return;
+                }
+
+                var el = AutomationElement.FromPoint(new Point(pt.X, pt.Y));
+                if (el == null)
+                {
+                    _elementUnderMouseOnSpeechStart = null;
+                    return;
+                }
+
+                var cur = el.Current;
+                if (cur.ProcessId == Environment.ProcessId)
+                {
+                    _elementUnderMouseOnSpeechStart = null;
+                    return;
+                }
+
+                string name = cur.Name?.Trim() ?? string.Empty;
+                string type = cur.ControlType?.ProgrammaticName?.Replace("ControlType.", "") ?? string.Empty;
+                string id = cur.AutomationId?.Trim() ?? string.Empty;
+                var bounds = SafeGetBounds(el);
+                _elementUnderMouseOnSpeechStart = new UnderMouseElementInfo(name, type, id, bounds);
+            }
+            catch
+            {
+                _elementUnderMouseOnSpeechStart = null;
+            }
+        }
+
+        /// <summary>
+        /// Pure priority helper for "this": item under mouse when speaking started -> selected item -> focused item.
+        /// </summary>
+        public static string? ResolveThisTargetPriority(string? underMouse, string? selected, string? focused)
+        {
+            if (!string.IsNullOrWhiteSpace(underMouse)) return underMouse.Trim();
+            if (!string.IsNullOrWhiteSpace(selected)) return selected.Trim();
+            if (!string.IsNullOrWhiteSpace(focused)) return focused.Trim();
+            return null;
+        }
+
+        public static bool IsSafeToRepeat(string? targetLabel)
+        {
+            if (string.IsNullOrWhiteSpace(targetLabel)) return true;
+            string lower = targetLabel.Trim().ToLowerInvariant();
+            return !(lower.Contains("delete") || lower.Contains("remove") ||
+                     lower.Contains("send") || lower.Contains("submit") ||
+                     lower.Contains("pay") || lower.Contains("buy") ||
+                     lower.Contains("checkout") || lower.Contains("order") ||
+                     lower.Contains("uninstall") || lower.Contains("shut down") ||
+                     lower.Contains("shutdown"));
+        }
+
         public static async Task<UiActionResult> InvokeElementAsync(
             string? automationId,
             string? name,
@@ -439,71 +513,54 @@ namespace DynamicIsland.App.Services
             {
                 ct.ThrowIfCancellationRequested();
 
+                string? rawChoice = !string.IsNullOrWhiteSpace(name) ? name.Trim() : automationId?.Trim();
+                if (int.TryParse(rawChoice, out int chosenNumber) && chosenNumber >= 1)
+                {
+                    (AutomationElement Element, string Name, Rect Bounds)? picked = null;
+                    lock (DisambiguationLock)
+                    {
+                        if (chosenNumber <= _pendingDisambiguation.Count)
+                        {
+                            picked = _pendingDisambiguation[chosenNumber - 1];
+                            _pendingDisambiguation.Clear();
+                        }
+                    }
+
+                    if (picked != null)
+                    {
+                        return await InvokeSpecificElementAsync(picked.Value.Element, picked.Value.Name, picked.Value.Bounds, ct).ConfigureAwait(false);
+                    }
+                }
+
                 var lookup = await Task.Run(() =>
                 {
                     ct.ThrowIfCancellationRequested();
-                    var el = FindForegroundElement(automationId, name, controlType, editableOnly: false);
-                    if (el == null) return (Element: (AutomationElement?)null, Name: string.Empty, Bounds: Rect.Empty);
-                    return (Element: el, Name: GetDisplayName(el, name, automationId), Bounds: SafeGetBounds(el));
+                    return FindForegroundMatches(automationId, name, controlType, editableOnly: false);
                 }, ct).ConfigureAwait(false);
 
-                if (lookup.Element == null)
+                if (lookup.Count == 0)
                 {
                     string target = !string.IsNullOrWhiteSpace(name) ? name : (automationId ?? "element");
-                    return new UiActionResult(false, $"Could not find UI element '{target}' in the foreground window.", Rect.Empty, target);
+                    return new UiActionResult(false, $"Could not find visible enabled UI element '{target}' in the active window.", Rect.Empty, target);
                 }
 
-                string matchedName = lookup.Name;
-                Rect bounds = lookup.Bounds;
-
-                // Smoothly glide the real mouse cursor to the element center before invoking
-                if (!bounds.IsEmpty && bounds.Width > 0 && bounds.Height > 0)
+                if (lookup.Count > 1)
                 {
-                    double centerX = bounds.Left + (bounds.Width / 2.0);
-                    double centerY = bounds.Top + (bounds.Height / 2.0);
-                    await MouseAutomationService.MoveCursorSmoothlyAsync(centerX, centerY, 260, ct).ConfigureAwait(false);
-                }
-
-                ct.ThrowIfCancellationRequested();
-
-                var patternResult = await Task.Run(() =>
-                {
-                    if (lookup.Element.TryGetCurrentPattern(InvokePattern.Pattern, out object? invokeObj) && invokeObj is InvokePattern invokePattern)
+                    var numbered = lookup.Take(6).Select((m, i) => (i + 1, m.Bounds)).ToList();
+                    lock (DisambiguationLock)
                     {
-                        invokePattern.Invoke();
-                        return new UiActionResult(true, $"Clicked '{matchedName}'.", bounds, matchedName);
+                        _pendingDisambiguation = lookup.Take(6).ToList();
                     }
+                    NumberedCandidatesRequested?.Invoke(numbered);
 
-                    if (lookup.Element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object? selectObj) && selectObj is SelectionItemPattern selectPattern)
-                    {
-                        selectPattern.Select();
-                        return new UiActionResult(true, $"Selected '{matchedName}'.", bounds, matchedName);
-                    }
-
-                    if (lookup.Element.TryGetCurrentPattern(TogglePattern.Pattern, out object? toggleObj) && toggleObj is TogglePattern togglePattern)
-                    {
-                        togglePattern.Toggle();
-                        return new UiActionResult(true, $"Toggled '{matchedName}'.", bounds, matchedName);
-                    }
-
-                    return (UiActionResult?)null;
-                }, ct).ConfigureAwait(false);
-
-                if (patternResult != null)
-                {
-                    return patternResult;
+                    string options = string.Join(", ", lookup.Take(6).Select((m, i) => $"{i + 1}: {m.Name}"));
+                    string target = !string.IsNullOrWhiteSpace(name) ? name : (automationId ?? "item");
+                    return new UiActionResult(false, $"Multiple items match '{target}': {options}. Ask the user which number they want.", Rect.Empty, target);
                 }
 
-                // Fallback to physical center click when Invoke/Select/Toggle patterns are unavailable
-                if (!bounds.IsEmpty && bounds.Width > 0 && bounds.Height > 0)
-                {
-                    double centerX = bounds.Left + (bounds.Width / 2.0);
-                    double centerY = bounds.Top + (bounds.Height / 2.0);
-                    var clickRes = await MouseAutomationService.ClickAtAsync(centerX, centerY, "left", matchedName, ct).ConfigureAwait(false);
-                    return new UiActionResult(clickRes.Success, clickRes.Success ? $"Clicked '{matchedName}'." : clickRes.ResultMessage, bounds, matchedName);
-                }
-
-                return new UiActionResult(false, $"Element '{matchedName}' does not support invoke, select, toggle, or coordinate click.", bounds, matchedName);
+                var single = lookup[0];
+                lock (DisambiguationLock) { _pendingDisambiguation.Clear(); }
+                return await InvokeSpecificElementAsync(single.Element, single.Name, single.Bounds, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -514,6 +571,135 @@ namespace DynamicIsland.App.Services
                 Debug.WriteLine($"[UiAutomationService] InvokeElementAsync error: {ex.Message}");
                 return new UiActionResult(false, $"Failed to invoke UI element: {ex.Message}", Rect.Empty, name ?? automationId ?? "");
             }
+        }
+
+        private static async Task<UiActionResult> InvokeSpecificElementAsync(
+            AutomationElement element,
+            string matchedName,
+            Rect bounds,
+            CancellationToken ct)
+        {
+            if (!bounds.IsEmpty && bounds.Width > 0 && bounds.Height > 0)
+            {
+                HighlightRequested?.Invoke(bounds, matchedName);
+            }
+
+            IntPtr fgBefore = ResolveTargetWindowHandle(out _);
+            string titleBefore = GetWindowTitleSafe(fgBefore);
+            string? focusBefore = TryGetFocusedRuntimeId();
+            string stateBefore = TryGetElementStateSnapshot(element);
+
+            if (!bounds.IsEmpty && bounds.Width > 0 && bounds.Height > 0)
+            {
+                double centerX = bounds.Left + (bounds.Width / 2.0);
+                double centerY = bounds.Top + (bounds.Height / 2.0);
+                await MouseAutomationService.MoveCursorSmoothlyAsync(centerX, centerY, 180, ct).ConfigureAwait(false);
+            }
+
+            ct.ThrowIfCancellationRequested();
+
+            string? usedMethod = await Task.Run(() =>
+            {
+                if (element.TryGetCurrentPattern(InvokePattern.Pattern, out object? invokeObj) && invokeObj is InvokePattern invokePattern)
+                {
+                    invokePattern.Invoke();
+                    return "invoke";
+                }
+                if (element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object? selectObj) && selectObj is SelectionItemPattern selectPattern)
+                {
+                    selectPattern.Select();
+                    return "select";
+                }
+                if (element.TryGetCurrentPattern(TogglePattern.Pattern, out object? toggleObj) && toggleObj is TogglePattern togglePattern)
+                {
+                    togglePattern.Toggle();
+                    return "toggle";
+                }
+                return (string?)null;
+            }, ct).ConfigureAwait(false);
+
+            if (usedMethod == null && !bounds.IsEmpty && bounds.Width > 0 && bounds.Height > 0)
+            {
+                double centerX = bounds.Left + (bounds.Width / 2.0);
+                double centerY = bounds.Top + (bounds.Height / 2.0);
+                var clickRes = await MouseAutomationService.ClickAtAsync(centerX, centerY, "left", matchedName, ct).ConfigureAwait(false);
+                if (!clickRes.Success)
+                    return new UiActionResult(false, clickRes.ResultMessage, bounds, matchedName);
+                usedMethod = "click";
+            }
+
+            if (usedMethod == null)
+            {
+                return new UiActionResult(false, $"Element '{matchedName}' does not support invoke, select, toggle, or click.", bounds, matchedName);
+            }
+
+            await Task.Delay(90, ct).ConfigureAwait(false);
+            bool changed = HasStateChanged(fgBefore, titleBefore, focusBefore, element, stateBefore);
+
+            if (!changed && usedMethod != "click" && IsSafeToRepeat(matchedName) &&
+                !bounds.IsEmpty && bounds.Width > 0 && bounds.Height > 0)
+            {
+                double centerX = bounds.Left + (bounds.Width / 2.0);
+                double centerY = bounds.Top + (bounds.Height / 2.0);
+                await MouseAutomationService.ClickAtAsync(centerX, centerY, "left", matchedName, ct).ConfigureAwait(false);
+                await Task.Delay(90, ct).ConfigureAwait(false);
+                changed = HasStateChanged(fgBefore, titleBefore, focusBefore, element, stateBefore);
+            }
+
+            if (!changed)
+            {
+                return new UiActionResult(false, $"Tried '{matchedName}', but nothing changed on screen.", bounds, matchedName);
+            }
+
+            return new UiActionResult(true, $"Clicked '{matchedName}'.", bounds, matchedName);
+        }
+
+        private static bool HasStateChanged(
+            IntPtr fgBefore,
+            string titleBefore,
+            string? focusBefore,
+            AutomationElement element,
+            string stateBefore)
+        {
+            IntPtr fgAfter = ResolveTargetWindowHandle(out _);
+            if (fgAfter != fgBefore) return true;
+            if (!string.Equals(titleBefore, GetWindowTitleSafe(fgAfter), StringComparison.Ordinal)) return true;
+            if (!string.Equals(focusBefore, TryGetFocusedRuntimeId(), StringComparison.Ordinal)) return true;
+            if (!string.Equals(stateBefore, TryGetElementStateSnapshot(element), StringComparison.Ordinal)) return true;
+            return false;
+        }
+
+        private static string GetWindowTitleSafe(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return string.Empty;
+            var sb = new StringBuilder(256);
+            User32.GetWindowText(hwnd, sb, sb.Capacity);
+            return sb.ToString();
+        }
+
+        private static string? TryGetFocusedRuntimeId()
+        {
+            try
+            {
+                var f = AutomationElement.FocusedElement;
+                if (f == null) return null;
+                return string.Join(".", f.GetRuntimeId());
+            }
+            catch { return null; }
+        }
+
+        private static string TryGetElementStateSnapshot(AutomationElement element)
+        {
+            try
+            {
+                var cur = element.Current;
+                string sel = element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object? sObj) && sObj is SelectionItemPattern sp
+                    ? sp.Current.IsSelected.ToString() : "";
+                string tog = element.TryGetCurrentPattern(TogglePattern.Pattern, out object? tObj) && tObj is TogglePattern tp
+                    ? tp.Current.ToggleState.ToString() : "";
+                return $"{cur.IsOffscreen}|{cur.IsEnabled}|{sel}|{tog}";
+            }
+            catch { return "gone"; }
         }
 
         public static UiActionResult SetElementText(string? automationId, string? name, string text)
@@ -556,17 +742,18 @@ namespace DynamicIsland.App.Services
             }
         }
 
-        private static AutomationElement? FindForegroundElement(
+        private static List<(AutomationElement Element, string Name, Rect Bounds)> FindForegroundMatches(
             string? automationId,
             string? name,
             string? controlType,
             bool editableOnly)
         {
+            var results = new List<(AutomationElement, string, Rect)>();
             IntPtr fg = ResolveTargetWindowHandle(out uint pid);
-            if (fg == IntPtr.Zero || pid == 0) return null;
+            if (fg == IntPtr.Zero || pid == 0) return results;
 
             var root = ResolveForegroundSearchRoot(fg);
-            if (root == null) return null;
+            if (root == null) return results;
 
             System.Windows.Automation.Condition condition = editableOnly
                 ? new OrCondition(
@@ -581,7 +768,6 @@ namespace DynamicIsland.App.Services
             string targetName = name?.Trim() ?? string.Empty;
             string targetType = controlType?.Trim() ?? string.Empty;
 
-            // 1. Prefer exact automationId match
             if (!string.IsNullOrEmpty(targetId))
             {
                 for (int i = 0; i < all.Count; i++)
@@ -590,27 +776,29 @@ namespace DynamicIsland.App.Services
                     {
                         var el = all[i];
                         var cur = el.Current;
-                        if (cur.IsOffscreen) continue;
+                        if (cur.IsOffscreen || !cur.IsEnabled) continue;
                         if (string.Equals(cur.AutomationId?.Trim(), targetId, StringComparison.OrdinalIgnoreCase))
                         {
-                            return el;
+                            results.Add((el, GetDisplayName(el, name, automationId), SafeGetBounds(el)));
+                            return results;
                         }
                     }
                     catch { }
                 }
             }
 
-            // 2. Fallback to case-insensitive name + optional controlType (exact first, then partial)
             if (!string.IsNullOrEmpty(targetName))
             {
-                AutomationElement? partialMatch = null;
+                var exactMatches = new List<(AutomationElement, string, Rect)>();
+                var partialMatches = new List<(AutomationElement, string, Rect)>();
+
                 for (int i = 0; i < all.Count; i++)
                 {
                     try
                     {
                         var el = all[i];
                         var cur = el.Current;
-                        if (cur.IsOffscreen) continue;
+                        if (cur.IsOffscreen || !cur.IsEnabled) continue;
 
                         if (!string.IsNullOrEmpty(targetType))
                         {
@@ -622,18 +810,43 @@ namespace DynamicIsland.App.Services
                         string elName = cur.Name?.Trim() ?? "";
                         if (string.Equals(elName, targetName, StringComparison.OrdinalIgnoreCase))
                         {
-                            return el;
+                            exactMatches.Add((el, elName, SafeGetBounds(el)));
                         }
-
-                        if (partialMatch == null && elName.Contains(targetName, StringComparison.OrdinalIgnoreCase))
+                        else if (elName.Contains(targetName, StringComparison.OrdinalIgnoreCase))
                         {
-                            partialMatch = el;
+                            partialMatches.Add((el, elName, SafeGetBounds(el)));
                         }
                     }
                     catch { }
                 }
-                if (partialMatch != null) return partialMatch;
+
+                if (exactMatches.Count > 0) return exactMatches;
+                if (partialMatches.Count > 0) return partialMatches;
             }
+
+            return results;
+        }
+
+        private static AutomationElement? FindForegroundElement(
+            string? automationId,
+            string? name,
+            string? controlType,
+            bool editableOnly)
+        {
+            var matches = FindForegroundMatches(automationId, name, controlType, editableOnly);
+            if (matches.Count > 0) return matches[0].Element;
+
+            IntPtr fg = ResolveTargetWindowHandle(out uint pid);
+            if (fg == IntPtr.Zero || pid == 0) return null;
+            var root = ResolveForegroundSearchRoot(fg);
+            if (root == null) return null;
+            System.Windows.Automation.Condition condition = editableOnly
+                ? new OrCondition(
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox))
+                : System.Windows.Automation.Condition.TrueCondition;
+            var all = root.FindAll(TreeScope.Descendants, condition);
 
             // 3. For editable fields (e.g., Windows 11 Notepad Document/Edit), fall back to the first visible Document or Edit control
             if (editableOnly)
@@ -797,6 +1010,12 @@ namespace DynamicIsland.App.Services
             {
                 windowTitle,
                 processName,
+                elementUnderMouse = _elementUnderMouseOnSpeechStart == null ? null : new
+                {
+                    name = _elementUnderMouseOnSpeechStart.Name,
+                    controlType = _elementUnderMouseOnSpeechStart.ControlType,
+                    automationId = _elementUnderMouseOnSpeechStart.AutomationId
+                },
                 focusedElement = string.IsNullOrEmpty(focusedName) ? null : new { name = focusedName, controlType = focusedType },
                 selectedItems,
                 selectedText = string.IsNullOrEmpty(selectedText) ? null : selectedText,

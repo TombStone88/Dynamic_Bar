@@ -266,6 +266,127 @@ namespace DynamicIsland.App.Learning.Services
             }
         }
 
+        private static readonly HashSet<string> SafeFamiliarTools = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "open_application", "open_installed_app", "open_url", "open_folder",
+            "control_media", "scroll_screen", "get_system_info", "manage_timer", "type_text"
+        };
+
+        /// <summary>
+        /// Finds a past successful single-step command with high similarity (>= 0.90) to the spoken request
+        /// without relying on hardcoded phrase lists. Returns false when unsure or if a newer correction exists.
+        /// </summary>
+        public bool TryFindFamiliarSuccessfulCommand(
+            string userSpeech,
+            out string toolName,
+            out string argsJson,
+            out double similarity)
+        {
+            toolName = string.Empty;
+            argsJson = "{}";
+            similarity = 0.0;
+
+            string normInput = NormalizeForFamiliarMatch(userSpeech);
+            if (string.IsNullOrWhiteSpace(normInput) || normInput.Length < 3)
+                return false;
+
+            var inputTokens = normInput.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (inputTokens.Length == 0 || inputTokens.Length > 8)
+                return false;
+
+            var records = GetRecentRecords(300);
+            if (records.Count == 0) return false;
+
+            InteractionFeedbackRecord? bestMatch = null;
+            double bestScore = 0.0;
+            bool ambiguousConflict = false;
+
+            foreach (var rec in records)
+            {
+                if (string.IsNullOrWhiteSpace(rec.OriginalInstruction) ||
+                    string.IsNullOrWhiteSpace(rec.SelectedTool))
+                {
+                    continue;
+                }
+
+                string normRec = NormalizeForFamiliarMatch(rec.OriginalInstruction);
+                if (string.IsNullOrWhiteSpace(normRec)) continue;
+
+                var recTokens = normRec.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                double sim = ComputeStrictCommandSimilarity(normInput, inputTokens, normRec, recTokens);
+                if (sim < 0.90) continue;
+
+                // If a newer record for this same phrasing failed or was corrected, do NOT fast-path it
+                if (!rec.Succeeded || !string.IsNullOrWhiteSpace(rec.UserCorrection) || rec.FailureKind != FailureCategory.None)
+                {
+                    if (bestMatch != null && rec.TimestampUtc >= bestMatch.TimestampUtc)
+                    {
+                        bestMatch = null;
+                        bestScore = 0.0;
+                    }
+                    continue;
+                }
+
+                if (!SafeFamiliarTools.Contains(rec.SelectedTool))
+                    continue;
+
+                if (bestMatch != null &&
+                    (!string.Equals(bestMatch.SelectedTool, rec.SelectedTool, StringComparison.OrdinalIgnoreCase) ||
+                     !string.Equals(bestMatch.SelectedArguments, rec.SelectedArguments, StringComparison.OrdinalIgnoreCase)) &&
+                    Math.Abs(sim - bestScore) < 0.05)
+                {
+                    ambiguousConflict = true;
+                }
+                else
+                {
+                    ambiguousConflict = false;
+                }
+
+                if (sim > bestScore || (Math.Abs(sim - bestScore) < 0.001 && bestMatch != null && rec.TimestampUtc > bestMatch.TimestampUtc))
+                {
+                    bestScore = sim;
+                    bestMatch = rec;
+                }
+            }
+
+            if (bestMatch == null || ambiguousConflict || bestScore < 0.90)
+                return false;
+
+            toolName = bestMatch.SelectedTool;
+            argsJson = string.IsNullOrWhiteSpace(bestMatch.SelectedArguments) ? "{}" : bestMatch.SelectedArguments;
+            similarity = bestScore;
+            return true;
+        }
+
+        private static string NormalizeForFamiliarMatch(string text)
+        {
+            string s = (text ?? string.Empty).Trim().ToLowerInvariant();
+            s = Regex.Replace(s, @"[,\.\?!]+", " ");
+            s = Regex.Replace(s, @"\s+", " ").Trim();
+            s = Regex.Replace(s, @"^(?:can you please|please can you|could you please|please could you|can you|could you|please|buddy|hey buddy)\s+", "");
+            s = Regex.Replace(s, @"\s+(?:please|for me|now|right now)$", "");
+            return s.Trim();
+        }
+
+        private static double ComputeStrictCommandSimilarity(string s1, string[] t1, string s2, string[] t2)
+        {
+            if (string.Equals(s1, s2, StringComparison.Ordinal)) return 1.0;
+            if (t1.Length != t2.Length) return 0.0;
+
+            int exactTokens = 0;
+            for (int i = 0; i < t1.Length; i++)
+            {
+                if (string.Equals(t1[i], t2[i], StringComparison.Ordinal))
+                    exactTokens++;
+                else if (InstalledAppFinderService.CalculateSimilarity(t1[i], t2[i]) < 0.85)
+                    return 0.0; // Never conflate different targets like "chrome" vs "edge"
+            }
+
+            double tokenRatio = (double)exactTokens / t1.Length;
+            double charSim = InstalledAppFinderService.CalculateSimilarity(s1, s2);
+            return Math.Min(charSim, 0.5 + 0.5 * tokenRatio);
+        }
+
         public static FailureCategory ClassifyFailure(string selectedTool, string executionResult)
         {
             string res = (executionResult ?? string.Empty).ToLowerInvariant();
@@ -505,5 +626,70 @@ namespace DynamicIsland.App.Learning.Services
                 BuddyDiagnostics.Log("FeedbackLearningService", $"Failed to append feedback record: {ex.Message}");
             }
         }
+
+        public static FeedbackSubmissionResult SubmitCorrection(
+            FeedbackSubmissionRequest request,
+            FeedbackLearningService? feedbackService = null,
+            AsrCorrectionService? asrCorrectionService = null)
+        {
+            if (request == null ||
+                string.IsNullOrWhiteSpace(request.OriginalInstruction) ||
+                string.IsNullOrWhiteSpace(request.UserCorrection))
+            {
+                return new FeedbackSubmissionResult(false, null, false, "Correction cannot be empty.");
+            }
+
+            var svc = feedbackService ?? Instance;
+            var asrSvc = asrCorrectionService ?? AsrCorrectionService.Instance;
+            string tool = string.IsNullOrWhiteSpace(request.SelectedTool) ? "unknown" : request.SelectedTool;
+            string args = string.IsNullOrWhiteSpace(request.SelectedArguments) ? "{}" : request.SelectedArguments;
+            var interp = InterpretFreeTextCorrection(
+                request.OriginalInstruction,
+                tool,
+                args,
+                request.UserCorrection.Trim());
+
+            if (interp.Kind == CorrectionInterpretationKind.CorrectedText ||
+                interp.Kind == CorrectionInterpretationKind.CorrectedIntent)
+            {
+                asrSvc.TryRegisterFromUiCorrection(request.OriginalInstruction, request.UserCorrection.Trim(), out _);
+            }
+
+            var failureKind = interp.Kind == CorrectionInterpretationKind.CorrectedText
+                ? FailureCategory.IntentInterpretationError
+                : (interp.IsVerified ? FailureCategory.ToolSelectionError : FailureCategory.IntentInterpretationError);
+
+            var record = svc.RecordExplicitCorrection(
+                originalInstruction: request.OriginalInstruction,
+                selectedTool: tool,
+                selectedArguments: args,
+                executionResult: string.IsNullOrWhiteSpace(request.ExecutionResult) ? request.InterpretedSummary : request.ExecutionResult,
+                userCorrection: request.UserCorrection.Trim(),
+                expectedBehavior: request.UserCorrection.Trim(),
+                failureKind: failureKind,
+                expectedTool: interp.ExpectedTool,
+                expectedArguments: interp.ExpectedArguments,
+                isVerified: interp.IsVerified);
+
+            bool datasetEligible = TrainingDatasetCuratorService.TryConvertToTrainingExample(record, out _, out _);
+            return new FeedbackSubmissionResult(true, record, datasetEligible, "✓ Correction saved");
+        }
     }
+
+    public sealed record FeedbackSubmissionRequest(
+        string OriginalInstruction,
+        string InterpretedSummary,
+        string SelectedTool,
+        string SelectedArguments,
+        string ExecutionResult,
+        bool Succeeded,
+        string UserCorrection
+    );
+
+    public sealed record FeedbackSubmissionResult(
+        bool Submitted,
+        InteractionFeedbackRecord? Record,
+        bool EligibleForTrainingDataset,
+        string StatusMessage
+    );
 }

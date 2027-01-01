@@ -623,6 +623,15 @@ namespace DynamicIsland.App.Services
             }
         }
 
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+        private const uint GW_ENABLEDPOPUP = 6;
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool EnumChildWindows(IntPtr hWndParent, EnumChildWindowProc lpEnumFunc, IntPtr lParam);
+
+        private delegate bool EnumChildWindowProc(IntPtr hWnd, IntPtr lParam);
+
         public static bool HasSavePromptDialog(uint processId, IntPtr mainHwnd)
         {
             if (SavePromptDetectorHandler != null)
@@ -633,23 +642,47 @@ namespace DynamicIsland.App.Services
             try
             {
                 if (mainHwnd == IntPtr.Zero || !User32.IsWindow(mainHwnd)) return false;
-                var root = System.Windows.Automation.AutomationElement.FromHandle(mainHwnd);
-                if (root == null) return false;
 
-                var buttons = root.FindAll(
-                    System.Windows.Automation.TreeScope.Descendants,
-                    new System.Windows.Automation.PropertyCondition(
-                        System.Windows.Automation.AutomationElement.ControlTypeProperty,
-                        System.Windows.Automation.ControlType.Button));
+                // Fast Win32 check: see if an enabled modal popup (e.g. Save / Don't Save dialog) owns the window
+                IntPtr popup = GetWindow(mainHwnd, GW_ENABLEDPOPUP);
+                IntPtr scanHwnd = (popup != IntPtr.Zero && popup != mainHwnd && User32.IsWindowVisible(popup))
+                    ? popup
+                    : mainHwnd;
 
                 bool hasSave = false;
                 bool hasDontSaveOrNo = false;
-                foreach (System.Windows.Automation.AutomationElement btn in buttons)
+                EnumChildWindows(scanHwnd, (childHwnd, _) =>
                 {
-                    string name = (btn.Current.Name ?? string.Empty).Trim().ToLowerInvariant();
-                    if (name is "save") hasSave = true;
-                    if (name is "don't save" or "dont save" or "do not save" or "no") hasDontSaveOrNo = true;
-                    if (hasSave && hasDontSaveOrNo) return true;
+                    if (!User32.IsWindowVisible(childHwnd)) return true;
+                    var sb = new StringBuilder(64);
+                    User32.GetWindowText(childHwnd, sb, sb.Capacity);
+                    string text = sb.ToString().Replace("&", string.Empty).Trim().ToLowerInvariant();
+                    if (text == "save") hasSave = true;
+                    if (text is "don't save" or "dont save" or "do not save" or "no") hasDontSaveOrNo = true;
+                    return !(hasSave && hasDontSaveOrNo);
+                }, IntPtr.Zero);
+
+                if (hasSave && hasDontSaveOrNo) return true;
+
+                // Fallback for modern WinUI/Store Notepad ContentDialog: inspect only direct/popup children if popup exists
+                if (popup != IntPtr.Zero && popup != mainHwnd)
+                {
+                    var root = System.Windows.Automation.AutomationElement.FromHandle(popup);
+                    if (root != null)
+                    {
+                        var buttons = root.FindAll(
+                            System.Windows.Automation.TreeScope.Descendants,
+                            new System.Windows.Automation.PropertyCondition(
+                                System.Windows.Automation.AutomationElement.ControlTypeProperty,
+                                System.Windows.Automation.ControlType.Button));
+                        foreach (System.Windows.Automation.AutomationElement btn in buttons)
+                        {
+                            string name = (btn.Current.Name ?? string.Empty).Trim().ToLowerInvariant();
+                            if (name is "save") hasSave = true;
+                            if (name is "don't save" or "dont save" or "do not save" or "no") hasDontSaveOrNo = true;
+                            if (hasSave && hasDontSaveOrNo) return true;
+                        }
+                    }
                 }
             }
             catch { }

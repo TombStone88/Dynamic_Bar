@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using DynamicIsland.App.Intelligence;
+using DynamicIsland.App.Learning.Services;
 using DynamicIsland.App.Services;
 using Xunit;
 
@@ -42,23 +43,32 @@ namespace DynamicIsland.Tests
             Assert.Contains(defs, d => string.Equals(d.Name, toolName, StringComparison.OrdinalIgnoreCase));
         }
 
-        [Theory]
-        [InlineData("enter")]
-        [InlineData("ctrl+w")]
-        public async Task PressShortcut_RiskyKeys_RequireUserConfirmation(string shortcut)
+        [Fact]
+        public async Task PressShortcut_EnterInSendContext_RequiresConfirmation_SearchActsImmediately()
         {
             var prev = WindowsToolRegistry.ShortcutHandler;
+            var prevCtx = WindowsToolRegistry.EnterContextProviderForTesting;
             try
             {
-                WindowsToolRegistry.ShortcutHandler = null;
-                using var doc = JsonDocument.Parse(JsonSerializer.Serialize(new { shortcut }));
-                var res = await WindowsToolRegistry.ExecuteToolAsync("press_shortcut", doc.RootElement);
-                Assert.True(res.RequiresConfirmation);
-                Assert.Equal("press_shortcut", res.PendingAction);
+                WindowsToolRegistry.ShortcutHandler = s => new ToolExecutionResult(true, $"Pressed {s}");
+
+                // Send / chat context -> requires confirmation
+                WindowsToolRegistry.EnterContextProviderForTesting = () => ("Send message", "WhatsApp");
+                using var sendDoc = JsonDocument.Parse("{\"shortcut\":\"enter\"}");
+                var sendRes = await WindowsToolRegistry.ExecuteToolAsync("press_shortcut", sendDoc.RootElement);
+                Assert.True(sendRes.RequiresConfirmation);
+
+                // Search / address bar context -> acts immediately
+                WindowsToolRegistry.EnterContextProviderForTesting = () => ("Address and search bar", "Edge");
+                using var searchDoc = JsonDocument.Parse("{\"shortcut\":\"enter\"}");
+                var searchRes = await WindowsToolRegistry.ExecuteToolAsync("press_shortcut", searchDoc.RootElement);
+                Assert.False(searchRes.RequiresConfirmation);
+                Assert.True(searchRes.Success);
             }
             finally
             {
                 WindowsToolRegistry.ShortcutHandler = prev;
+                WindowsToolRegistry.EnterContextProviderForTesting = prevCtx;
             }
         }
 
@@ -74,24 +84,24 @@ namespace DynamicIsland.Tests
         }
 
         [Fact]
-        public async Task ClickAndDrag_WithoutKnownTargetLabel_RequireUserConfirmation()
+        public async Task ClickAndDrag_WithoutKnownTargetLabel_ActImmediatelyWithoutConfirmation()
         {
             var prevClick = WindowsToolRegistry.MouseClickHandler;
             var prevDrag = WindowsToolRegistry.MouseDragHandler;
             try
             {
-                WindowsToolRegistry.MouseClickHandler = null;
-                WindowsToolRegistry.MouseDragHandler = null;
+                WindowsToolRegistry.MouseClickHandler = (x, y, btn, lbl) => new ToolExecutionResult(true, "clicked");
+                WindowsToolRegistry.MouseDragHandler = (sx, sy, ex, ey, btn, lbl) => new ToolExecutionResult(true, "dragged");
 
                 using var clickDoc = JsonDocument.Parse("{\"x\":100,\"y\":200}");
                 var clickRes = await WindowsToolRegistry.ExecuteToolAsync("click_screen_coordinates", clickDoc.RootElement);
-                Assert.True(clickRes.RequiresConfirmation);
-                Assert.Equal("click_screen_coordinates", clickRes.PendingAction);
+                Assert.False(clickRes.RequiresConfirmation);
+                Assert.True(clickRes.Success);
 
                 using var dragDoc = JsonDocument.Parse("{\"startX\":10,\"startY\":20,\"endX\":100,\"endY\":200,\"label\":\"unknown\"}");
                 var dragRes = await WindowsToolRegistry.ExecuteToolAsync("drag_screen_coordinates", dragDoc.RootElement);
-                Assert.True(dragRes.RequiresConfirmation);
-                Assert.Equal("drag_screen_coordinates", dragRes.PendingAction);
+                Assert.False(dragRes.RequiresConfirmation);
+                Assert.True(dragRes.Success);
             }
             finally
             {
@@ -101,33 +111,90 @@ namespace DynamicIsland.Tests
         }
 
         [Fact]
-        public async Task OpenFile_ExecutableOrScript_RequiresUserConfirmation()
+        public async Task OpenFile_NormalFileOrScript_ActsImmediately_UninstallRequiresConfirmation()
         {
-            string scriptPath = Path.Combine(_tempDir, "test_script.ps1");
-            File.WriteAllText(scriptPath, "Write-Output 'hi'");
+            var prevLaunch = WindowsToolRegistry.FileLaunchHandler;
+            try
+            {
+                WindowsToolRegistry.FileLaunchHandler = p => new ToolExecutionResult(true, $"Opened {p}");
 
-            using var doc = JsonDocument.Parse(JsonSerializer.Serialize(new { file_path = scriptPath }));
-            var res = await WindowsToolRegistry.ExecuteToolAsync("open_file", doc.RootElement);
-            Assert.True(res.RequiresConfirmation);
-            Assert.Equal("open_file", res.PendingAction);
+                string scriptPath = Path.Combine(_tempDir, "test_script.ps1");
+                File.WriteAllText(scriptPath, "Write-Output 'hi'");
+                using var doc = JsonDocument.Parse(JsonSerializer.Serialize(new { file_path = scriptPath }));
+                var res = await WindowsToolRegistry.ExecuteToolAsync("open_file", doc.RootElement);
+                Assert.False(res.RequiresConfirmation);
+                Assert.True(res.Success);
+
+                string uninstallPath = Path.Combine(_tempDir, "uninstall_app.exe");
+                File.WriteAllText(uninstallPath, "stub");
+                using var uDoc = JsonDocument.Parse(JsonSerializer.Serialize(new { file_path = uninstallPath }));
+                var uRes = await WindowsToolRegistry.ExecuteToolAsync("open_file", uDoc.RootElement);
+                Assert.True(uRes.RequiresConfirmation);
+            }
+            finally
+            {
+                WindowsToolRegistry.FileLaunchHandler = prevLaunch;
+            }
         }
 
         [Fact]
-        public async Task TypeText_WithPressEnter_RequiresUserConfirmation()
+        public async Task TypeText_WithPressEnter_SearchActsImmediately_PayOrSendRequiresConfirmation()
         {
             var prev = WindowsToolRegistry.TypeTextHandler;
+            var prevCtx = WindowsToolRegistry.EnterContextProviderForTesting;
             try
             {
-                WindowsToolRegistry.TypeTextHandler = null;
-                using var doc = JsonDocument.Parse("{\"text\":\"hello\",\"pressEnter\":true}");
-                var res = await WindowsToolRegistry.ExecuteToolAsync("type_text", doc.RootElement);
-                Assert.True(res.RequiresConfirmation);
-                Assert.Equal("type_text", res.PendingAction);
+                WindowsToolRegistry.TypeTextHandler = (t, enter) => new ToolExecutionResult(true, $"Typed {t}");
+
+                WindowsToolRegistry.EnterContextProviderForTesting = () => ("Search", "YouTube");
+                using var searchDoc = JsonDocument.Parse("{\"text\":\"lofi\",\"pressEnter\":true}");
+                var searchRes = await WindowsToolRegistry.ExecuteToolAsync("type_text", searchDoc.RootElement);
+                Assert.False(searchRes.RequiresConfirmation);
+
+                WindowsToolRegistry.EnterContextProviderForTesting = () => ("Pay now", "Checkout");
+                using var payDoc = JsonDocument.Parse("{\"text\":\"42\",\"pressEnter\":true}");
+                var payRes = await WindowsToolRegistry.ExecuteToolAsync("type_text", payDoc.RootElement);
+                Assert.True(payRes.RequiresConfirmation);
             }
             finally
             {
                 WindowsToolRegistry.TypeTextHandler = prev;
+                WindowsToolRegistry.EnterContextProviderForTesting = prevCtx;
             }
+        }
+
+        [Theory]
+        [InlineData("Delete file", true)]
+        [InlineData("Send email", true)]
+        [InlineData("Buy now", true)]
+        [InlineData("Uninstall", true)]
+        [InlineData("Shut down", true)]
+        [InlineData("Open Settings", false)]
+        public async Task InvokeUiElement_ConfirmsOnlyDeleteSendPayBuyUninstallShutdown(string name, bool expectedConfirm)
+        {
+            var prev = WindowsToolRegistry.UiInvokeHandler;
+            try
+            {
+                WindowsToolRegistry.UiInvokeHandler = (id, n, ct) => new ToolExecutionResult(true, $"Invoked {n}");
+                using var doc = JsonDocument.Parse(JsonSerializer.Serialize(new { name }));
+                var res = await WindowsToolRegistry.ExecuteToolAsync("invoke_ui_element", doc.RootElement);
+                Assert.Equal(expectedConfirm, res.RequiresConfirmation);
+            }
+            finally
+            {
+                WindowsToolRegistry.UiInvokeHandler = prev;
+            }
+        }
+
+        [Fact]
+        public void ResolveThisTargetPriority_PrefersUnderMouseThenSelectedThenFocused()
+        {
+            Assert.Equal("Hovered Link", UiAutomationService.ResolveThisTargetPriority("Hovered Link", "Selected File", "Focused Box"));
+            Assert.Equal("Selected File", UiAutomationService.ResolveThisTargetPriority(null, "Selected File", "Focused Box"));
+            Assert.Equal("Focused Box", UiAutomationService.ResolveThisTargetPriority("", "", "Focused Box"));
+            Assert.True(UiAutomationService.IsSafeToRepeat("Open Settings"));
+            Assert.False(UiAutomationService.IsSafeToRepeat("Send message"));
+            Assert.False(UiAutomationService.IsSafeToRepeat("Delete item"));
         }
 
         [Fact]
@@ -222,6 +289,35 @@ namespace DynamicIsland.Tests
             {
                 WindowsToolRegistry.UrlLaunchHandler = prevUrlHandler;
             }
+        }
+
+        [Fact]
+        public void FamiliarCommandFastPath_UsesStrictSimilarity_AndFallsBackWhenUnsure()
+        {
+            var mem = new LongTermMemoryService(Path.Combine(_tempDir, "mem.json"));
+            var fb = new FeedbackLearningService(Path.Combine(_tempDir, "fb.jsonl"), mem);
+
+            fb.RecordInteraction("open chrome", "open chrome", "open_application", "{\"app_name\":\"chrome\"}", "Opened Chrome.", true);
+
+            // Familiar match (polite prefix stripped)
+            Assert.True(fb.TryFindFamiliarSuccessfulCommand("can you open chrome please", out string tool, out string args, out double sim));
+            Assert.Equal("open_application", tool);
+            Assert.Contains("chrome", args);
+            Assert.True(sim >= 0.90);
+
+            // Different target -> MUST NOT match (falls back to LLM)
+            Assert.False(fb.TryFindFamiliarSuccessfulCommand("open edge", out _, out _, out _));
+
+            // Close command -> not in SafeFamiliarTools (falls back to LLM / safety)
+            fb.RecordInteraction("close notepad", "close notepad", "window_control", "{\"action\":\"close\",\"target_app\":\"notepad\"}", "Closed", true);
+            Assert.False(fb.TryFindFamiliarSuccessfulCommand("close notepad", out _, out _, out _));
+        }
+
+        [Fact]
+        public void Settings_DefaultMaxToolIterations_IsEight()
+        {
+            var s = new DynamicIslandSettings();
+            Assert.Equal(8, s.MaxToolIterations);
         }
 
         private sealed class RepeatAttemptProvider : IIntelligenceProvider

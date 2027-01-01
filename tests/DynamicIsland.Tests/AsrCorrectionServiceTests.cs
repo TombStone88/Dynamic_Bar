@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using DynamicIsland.App.Controls;
 using DynamicIsland.App.Learning.Services;
 using Xunit;
 
@@ -62,7 +61,7 @@ namespace DynamicIsland.Tests
             var fb = new FeedbackLearningService(Path.Combine(_tempDir, "feedback.jsonl"), mem);
             var asr = new AsrCorrectionService(Path.Combine(_tempDir, "asr.json"));
 
-            var submitRes = AssistantFeedbackControl.SubmitCorrection(
+            var submitRes = FeedbackLearningService.SubmitCorrection(
                 new FeedbackSubmissionRequest(
                     OriginalInstruction: "type my name is niro",
                     InterpretedSummary: "Typed \"my name is niro\"",
@@ -83,7 +82,7 @@ namespace DynamicIsland.Tests
             Assert.Equal("type my name is nirav", corrected.CorrectedTranscript);
 
             // Also works for full phrase corrections like "i said my name is nirav" on "type, my name is nero"
-            var submitPhrase = AssistantFeedbackControl.SubmitCorrection(
+            var submitPhrase = FeedbackLearningService.SubmitCorrection(
                 new FeedbackSubmissionRequest("type, my name is nero", "Typed", "type_text", "{}", "ok", true, "i said my name is nirav"),
                 fb,
                 asr);

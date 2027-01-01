@@ -27,7 +27,10 @@ namespace DynamicIsland.App.Models
         VolumeHud,
 
         /// <summary>LocalSend file transfer deck (360×140, r=28)</summary>
-        FileTransfer
+        FileTransfer,
+
+        /// <summary>Active countdown timer & reminder view (196×40, r=20)</summary>
+        TimerDeck
     }
 
     /// <summary>
@@ -41,10 +44,11 @@ namespace DynamicIsland.App.Models
             IslandState.CalendarDeck => new(360, 180, 28),
             IslandState.CompactMusic => new(270, 38, 19),
             IslandState.ExpandedMusic => new(360, 180, 28),
-            IslandState.VoiceCompanion => new(350, 70, 28),
+            IslandState.VoiceCompanion => new(200, 42, 21),
             IslandState.GamingTelemetry => new(290, 34, 17),
             IslandState.VolumeHud => new(224, 38, 19),
             IslandState.FileTransfer => new(360, 140, 28),
+            IslandState.TimerDeck => new(196, 40, 20),
             _ => new(168, 36, 18)
         };
     }

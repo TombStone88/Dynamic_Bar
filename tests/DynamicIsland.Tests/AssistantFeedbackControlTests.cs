@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using DynamicIsland.App.Controls;
 using DynamicIsland.App.Learning.Models;
 using DynamicIsland.App.Learning.Services;
 using Xunit;
@@ -28,7 +27,7 @@ namespace DynamicIsland.Tests
             var mem = new LongTermMemoryService(Path.Combine(_tempDir, "memories.json"));
             var fb = new FeedbackLearningService(Path.Combine(_tempDir, "feedback.jsonl"), mem);
 
-            var res = AssistantFeedbackControl.SubmitCorrection(
+            var res = FeedbackLearningService.SubmitCorrection(
                 new FeedbackSubmissionRequest(
                     OriginalInstruction: "Open Chrome",
                     InterpretedSummary: "Edge opened.",
@@ -59,7 +58,7 @@ namespace DynamicIsland.Tests
             var mem = new LongTermMemoryService(Path.Combine(_tempDir, "memories.json"));
             var fb = new FeedbackLearningService(Path.Combine(_tempDir, "feedback.jsonl"), mem);
 
-            var res = AssistantFeedbackControl.SubmitCorrection(
+            var res = FeedbackLearningService.SubmitCorrection(
                 new FeedbackSubmissionRequest(
                     OriginalInstruction: "type my name is niro",
                     InterpretedSummary: "I've typed \"my name is niro\".",
@@ -88,7 +87,7 @@ namespace DynamicIsland.Tests
             var mem = new LongTermMemoryService(Path.Combine(_tempDir, "memories.json"));
             var fb = new FeedbackLearningService(Path.Combine(_tempDir, "feedback.jsonl"), mem);
 
-            var res = AssistantFeedbackControl.SubmitCorrection(
+            var res = FeedbackLearningService.SubmitCorrection(
                 new FeedbackSubmissionRequest(
                     OriginalInstruction: "open not bad",
                     InterpretedSummary: "Opened wrong app.",
@@ -112,14 +111,14 @@ namespace DynamicIsland.Tests
             var mem = new LongTermMemoryService(Path.Combine(_tempDir, "memories.json"));
             var fb = new FeedbackLearningService(Path.Combine(_tempDir, "feedback.jsonl"), mem);
 
-            var multiStep = AssistantFeedbackControl.SubmitCorrection(
+            var multiStep = FeedbackLearningService.SubmitCorrection(
                 new FeedbackSubmissionRequest("open not burden type hello", "Typed wrong", "unknown", "{}", "ok", true, "open notepad and type hello"),
                 fb);
             Assert.False(multiStep.Record!.IsVerifiedCorrection);
             Assert.Null(multiStep.Record.ExpectedTool);
             Assert.False(multiStep.EligibleForTrainingDataset);
 
-            var clarif = AssistantFeedbackControl.SubmitCorrection(
+            var clarif = FeedbackLearningService.SubmitCorrection(
                 new FeedbackSubmissionRequest("do the thing", "Clicked", "click_screen_coordinates", "{}", "ok", true, "No, that's not what I meant."),
                 fb);
             Assert.False(clarif.Record!.IsVerifiedCorrection);
@@ -133,7 +132,7 @@ namespace DynamicIsland.Tests
             var mem = new LongTermMemoryService(Path.Combine(_tempDir, "memories.json"));
             var fb = new FeedbackLearningService(Path.Combine(_tempDir, "feedback.jsonl"), mem);
 
-            var res = AssistantFeedbackControl.SubmitCorrection(
+            var res = FeedbackLearningService.SubmitCorrection(
                 new FeedbackSubmissionRequest("open edge", "opened edge", "open_application", "{}", "ok", true, "   "),
                 fb);
 
